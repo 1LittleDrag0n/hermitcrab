@@ -17,6 +17,7 @@
 
 set -uo pipefail
 
+unset CDPATH
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=kde-lib.sh
 source "$SCRIPT_DIR/kde-lib.sh" || { echo "kde-lib.sh not found next to this script"; exit 1; }
@@ -68,6 +69,15 @@ fi
 STAGE_ROOT="$HOME/.local/state/hermitcrab/staging"
 STAGED=no
 KEEP_STAGE=no
+kp_only_one || exit 1
+trap kp_only_one_end EXIT          # replaced below by the full clean-up
+# A run that was killed (power cut, crash) can leave its unlocked working copy
+# behind. Remove it, unless it was kept on purpose or is still being written.
+for d in "$STAGE_ROOT"/*/; do
+    [ -d "$d" ] || continue
+    [ -e "$d/.kept" ] && continue
+    kp_rmtree "$d" && info "Removed the working copy of a backup that was interrupted: $(basename "$d")"
+done
 est="${KP_ESTIMATE_BYTES:-0}"
 FOLDER_NOTE=""
 
@@ -110,13 +120,19 @@ if [ "$STAGED" = no ] && [ "$est" -gt 0 ]; then
 fi
 # the backup must never end up inside itself
 KP_EXCLUDES+=("$HOME/.local/state/hermitcrab" "$FINAL")
+# Podman's storage belongs to other user numbers and can't be copied as files
+[ "${KP_GUI:-0}" = "1" ] || KP_EXCLUDES+=("$HOME/.local/share/containers/storage")
 # This PC's KDE Connect identity: two devices with the same one can't pair.
 [ "${KP_GUI:-0}" = "1" ] || KP_EXCLUDES+=("$HOME/.config/kdeconnect")
 
 KP_PROBLEMS=$(mktemp)
 _migrate_exit() {
+    kp_no_interrupt
     cleanup_owner_cache
     rm -f "$KP_PROBLEMS"
+    kp_sudo_end
+    kp_gpg_end
+    kp_only_one_end
     kp_forget_password
     # cancelled while writing the archive → don't leave a half file behind
     if [ "${ARCHIVING:-no}" = "yes" ] && [ -n "${ARCHIVE:-}" ]; then
@@ -125,7 +141,7 @@ _migrate_exit() {
     # A staged folder is a temporary plain copy: always remove it unless we
     # deliberately kept it because the archive failed.
     if [ "$STAGED" = "yes" ] && [ "$KEEP_STAGE" != "yes" ] && [ -d "$OUT" ]; then
-        rm -rf "$OUT"
+        kp_rmtree "$OUT"
     fi
     kp_end_log
 }
@@ -133,6 +149,7 @@ trap _migrate_exit EXIT
 # Without these, a cancel (SIGTERM from the app, Ctrl+C in a terminal) kills
 # bash WITHOUT running the EXIT trap — leaving the plain staged copy behind.
 trap 'exit 143' TERM
+trap 'exit 141' PIPE      # the app that shows the output is gone
 trap 'exit 130' INT
 trap 'exit 129' HUP
 
@@ -144,6 +161,7 @@ if [ "$ENCRYPT" = "yes" ]; then
         echo "  If you forget the password, the backup cannot be opened. There is no reset."
         kp_ask_new_password
     fi
+    kp_gpg_works || { error "gpg on this PC can't lock the backup, so nothing was started. Try: sudo pacman -S gnupg"; exit 1; }
 fi
 
 mkdir -p "$OUT" && chmod 700 "$OUT" || { error "Could not create $OUT"; exit 1; }
@@ -170,6 +188,14 @@ echo ""
 echo -e "  ${RED}⚠  Contains WiFi passwords, SSH/GPG keys, browser data.${NC}"
 echo -e "  ${RED}   Keep this archive private. Do NOT share it.${NC}"
 
+# Asked now, not an hour from now: after this you can walk away.
+NM_DIR=/etc/NetworkManager/system-connections
+if { [ -d "$NM_DIR" ] && ! is_excluded "$NM_DIR"; } || \
+   { [ -d /boot ] && [ ! -r /boot ] && ! is_excluded "@tweak:@boot"; } || \
+   { [ -d /etc/sudoers.d ] && [ ! -r /etc/sudoers.d ] && ! is_excluded "@tweak:/etc/sudoers.d"; }; then
+    kp_sudo_start "to read WiFi passwords and system settings (nothing is changed)"
+fi
+
 build_owner_cache
 
 # =============================================================================
@@ -183,7 +209,7 @@ for cfg in \
     kscreenlockerrc ksmserverrc ksplashrc breezerc kxkbrc khotkeysrc \
     kded5rc kded6rc dolphinrc konsolerc spectaclerc krunnerrc \
     kwalletrc kwallet5rc mimeapps.list kiorc powerdevilrc \
-    kactivitymanagerdrc plasmanotifyrc kwinrulesrc \
+    kactivitymanagerdrc plasmanotifyrc \
     systemsettingsrc kfontinstuirc gtkrc gtkrc-2.0; do
     safe_copy "$HOME/.config/$cfg" "$OUT/kde-config/config/$cfg"
 done
@@ -495,13 +521,15 @@ header "12 · Network & power"
 # =============================================================================
 N="$OUT/network"; mkdir -p "$N"
 if [ -d /etc/NetworkManager/system-connections ] && ! is_excluded /etc/NetworkManager/system-connections; then
-    if sudo cp -a /etc/NetworkManager/system-connections "$N/nm-connections" 2>/dev/null; then
-        sudo chown -R "$USER:$USER" "$N/nm-connections"
-        chmod -R 600 "$N/nm-connections"/* 2>/dev/null
+    if hct_read_as_root "$N/.root" /etc/NetworkManager/system-connections; then
+        mkdir -p "$N/nm-connections"
+        find "$N/.root/files" -type f -exec mv -t "$N/nm-connections" {} +
+        chmod 600 "$N/nm-connections"/* 2>/dev/null
         success "NetworkManager connections (WiFi/VPN)"
     else
         problem "WiFi and VPN passwords: could not be read (was the password entered?)"
     fi
+    kp_rmtree "$N/.root"
 fi
 safe_copy /etc/tlp.conf          "$N/tlp.conf"
 safe_copy /etc/auto-cpufreq.conf "$N/auto-cpufreq.conf"
@@ -516,14 +544,14 @@ if [ -d "$HOME/.ssh" ] && ! is_excluded "$HOME/.ssh"; then
     kp_cp "$HOME/.ssh" "$K/ssh" && success "SSH keys"
 fi
 if command -v gpg &>/dev/null && ! is_excluded "@gpg"; then
-    gpg --export --armor             > "$K/gpg-public.asc"     2>/dev/null
-    gpg --export-secret-keys --armor > "$K/gpg-private.asc"    2>/dev/null
-    gpg --export-ownertrust          > "$K/gpg-ownertrust.txt" 2>/dev/null
+    gpg --no-options --export --armor             > "$K/gpg-public.asc"     2>/dev/null
+    gpg --no-options --export-secret-keys --armor > "$K/gpg-private.asc"    2>/dev/null
+    gpg --no-options --export-ownertrust          > "$K/gpg-ownertrust.txt" 2>/dev/null
     for f in gpg.conf gpg-agent.conf scdaemon.conf dirmngr.conf; do
         safe_copy "$HOME/.gnupg/$f" "$K/gnupg-conf/$f"
     done
     chmod 600 "$K"/gpg-*.asc 2>/dev/null
-    if gpg --batch --list-secret-keys --with-colons 2>/dev/null | grep -q '^sec' && ! [ -s "$K/gpg-private.asc" ]; then
+    if gpg --no-options --batch --list-secret-keys --with-colons 2>/dev/null | grep -q '^sec' && ! [ -s "$K/gpg-private.asc" ]; then
         problem "GPG private keys: could not be exported (was the key's password entered?)"
     else
         success "GPG keys"
@@ -600,10 +628,12 @@ ARCHIVING=no      # until here, a cancel removes the unchecked archive
 FOLDER_DELETED=no
 if [ "$DELETE_FOLDER" = "yes" ]; then
     if [ "$ARCHIVE_OK" = "yes" ]; then
-        rm -rf "$OUT" && FOLDER_DELETED=yes && success "Backup folder deleted"
+        if kp_rmtree "$OUT"; then FOLDER_DELETED=yes; success "Backup folder deleted"
+        else problem "The unlocked folder $OUT could not be deleted completely. Please delete it yourself."; fi
     else
-        KEEP_STAGE=yes
+        KEEP_STAGE=yes; : > "$OUT/.kept"
         warn "Keeping the folder, because the archive isn't good"
+        [ "$ENCRYPT" != yes ] || problem "The folder $OUT is NOT password protected. Delete it when you no longer need it."
     fi
 fi
 

@@ -11,6 +11,7 @@
 
 set -uo pipefail
 
+unset CDPATH
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=kde-lib.sh
 source "$SCRIPT_DIR/kde-lib.sh" || { echo "kde-lib.sh not found next to this script"; exit 1; }
@@ -36,13 +37,19 @@ PLASMA_WAS_RUNNING=no
 # panels, and never leave an unpacked private backup lying around.
 start_plasmashell() { :; }      # replaced below, once there is something to restart
 _restore_exit() {
+    kp_no_interrupt
     [ "$PLASMA_WAS_RUNNING" = yes ] && start_plasmashell
-    [ -n "$TMP" ] && rm -rf "$TMP"
+    [ -n "$TMP" ] && kp_rmtree "$TMP"
     rm -f "$KP_PROBLEMS"
+    kp_sudo_end
+    kp_gpg_end
+    kp_only_one_end
     kp_end_log
 }
+kp_only_one || exit 1
 trap _restore_exit EXIT
 trap 'exit 143' TERM
+trap 'exit 141' PIPE      # the app that shows the output is gone
 trap 'exit 130' INT
 trap 'exit 129' HUP
 
@@ -854,14 +861,15 @@ if [ "$TYPE" = "migrate" ]; then
         fi
         if { [ -s "$IN/keys/gpg-public.asc" ] || [ -s "$IN/keys/gpg-private.asc" ]; } && \
            ask "Import GPG keys? (trusted machine only)" "n"; then
+            mkdir -p -m 700 "$HOME/.gnupg"
             for f in gpg-public.asc gpg-private.asc; do
                 [ -s "$IN/keys/$f" ] || continue
-                gpg --batch --import "$IN/keys/$f" 2>/dev/null || problem "GPG: $f could not be imported"
+                gpg --no-options --batch --import "$IN/keys/$f" 2>/dev/null || problem "GPG: $f could not be imported"
             done
             safe_restore_dir "$IN/keys/gnupg-conf" "$HOME/.gnupg"
             chmod 700 "$HOME/.gnupg"
             [ -f "$IN/keys/gpg-ownertrust.txt" ] && \
-                gpg --import-ownertrust "$IN/keys/gpg-ownertrust.txt" 2>/dev/null
+                gpg --no-options --import-ownertrust "$IN/keys/gpg-ownertrust.txt" 2>/dev/null
             success "GPG keys imported"
         fi
     fi
@@ -1031,7 +1039,7 @@ fc-cache -f &>/dev/null
 # System tweaks are only ever SHOWN. Keep the report before the pack goes away.
 [ "$TYPE" = "migrate" ] && hc_keep_tweaks "$IN/system-tweaks"
 
-$CLEANUP && rm -rf "$TMP" && TMP=""
+$CLEANUP && kp_rmtree "$TMP" && TMP=""
 rmdir "$KP_UNDO/home" "$KP_UNDO" 2>/dev/null
 
 NPROB=$(kp_problem_count)

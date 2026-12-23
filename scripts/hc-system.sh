@@ -79,10 +79,9 @@ hct_secret_text() {
         '(^|[^a-z])(password|passwd|passphrase|psk|secret|api[_-]?key|(auth|access)?[_-]?token|private[_-]?key)[[:space:]]*[=:][[:space:]]*[^[:space:]]|BEGIN [A-Z ]*PRIVATE KEY'
 }
 
-# Boot loader settings. Usually only root can read /boot. $1 = "sudo" or "".
+# Boot loader settings. Usually only root can read /boot.
 hct_boot_files() {
-    # shellcheck disable=SC2016
-    ${1:+sudo} sh -c '
+    sh -c '
         for f in /boot/refind_linux.conf /boot/EFI/refind/refind.conf /efi/EFI/refind/refind.conf \
                  /boot/loader/loader.conf /boot/loader/entries/*.conf /efi/loader/entries/*.conf \
                  /boot/limine.conf /boot/limine/limine.conf /boot/EFI/limine/limine.conf \
@@ -303,35 +302,68 @@ hct_hardware() {     # tied to the machine it came from
 
 # ── backup: write the report ─────────────────────────────────────────────────
 
-# _hct_store DEST CATEGORY PATH STATE PKG SECRET — copy one file, note it down
-_hct_store() {
-    local dest="$1" cat="$2" path="$3" state="$4" pkg="$5" sec="$6"
-    local stored="-" perm="-" size as_root="" view
-    HCT_N=$(( HCT_N + 1 )); view="view/$(printf '%04d' "$HCT_N").txt"
-    case "$path" in
-        @*) ;;
-        *)
-            [ -r "$path" ] || as_root=1
-            perm=$(${as_root:+sudo} stat -c %a "$path" 2>/dev/null || echo 644)
-            size=$(${as_root:+sudo} du -sb "$path" 2>/dev/null | cut -f1)
-            if [ -n "$as_root" ] && [ "$sec" = 0 ] && ${as_root:+sudo} cat "$path" 2>/dev/null | hct_secret_text; then
-                sec=1
+# Everything only root can read, fetched with ONE sudo call. (One call per file
+# asked for the password again and again when there is no terminal.)
+#   hct_read_as_root INTO FOLDER…     "@boot" = the boot loader's files
+# Leaves INTO/files/<path> and INTO/list (path ⇥ permissions ⇥ bytes).
+# Root only reads and sends; you write. A cancel can't leave files of root behind.
+hct_read_as_root() {
+    local into="$1" s f; shift
+    mkdir -p "$into/files" && chmod 700 "$into" || return 1
+    # shellcheck disable=SC2016
+    sudo sh -c '
+        cd / || exit 1
+        max=$1; shift
+        for want; do
+            if [ "$want" = @boot ]; then
+                for f in boot/refind_linux.conf boot/EFI/refind/refind.conf efi/EFI/refind/refind.conf \
+                         boot/loader/loader.conf boot/loader/entries/*.conf efi/loader/entries/*.conf \
+                         boot/limine.conf boot/limine/limine.conf boot/EFI/limine/limine.conf \
+                         boot/grub/custom.cfg boot/syslinux/syslinux.cfg; do
+                    [ -f "$f" ] && printf "%s\0" "$f"
+                done
+            else
+                find "${want#/}" -type f -size "+${max}c" -exec echo "TOOLARGE /{}" \; >&2
+                find "${want#/}" -type f ! -size "+${max}c" -print0
             fi
-            local max=$HCT_MAX_FILE
-            case "$cat" in "Vulkan layers"|"Installed by hand"*) max=$HCT_MAX_TREE ;; esac
-            if [ "$sec" = 0 ] && [ "$state" != "disabled" ] && [ "${size:-0}" -le "$max" ]; then
-                local to="$dest/files$path"
-                mkdir -p "$(dirname "$to")"
-                if [ -d "$path" ]; then cp -a "$path" "$to" 2>/dev/null
-                elif [ -n "$as_root" ]; then sudo cat "$path" 2>/dev/null | cat > "$to"
-                else cp --preserve=mode,timestamps "$path" "$to" 2>/dev/null; fi
-                if [ -e "$to" ]; then
-                    chmod -R u+rwX "$to" 2>/dev/null     # so the report folder can be deleted
-                    stored="files$path"
-                fi
-            fi ;;
-    esac
-    local src="$path"
+        done | tar -cf - --no-recursion --null -T -
+    ' sh "$HCT_MAX_FILE" "$@" 2>"$into/err" | tar -xpf - -C "$into/files" 2>/dev/null
+    s=("${PIPESTATUS[@]}")
+    find "$into/files" -type f -printf '/%P\t%m\t%s\n' > "$into/list"
+    if [ "${s[0]}" -ne 0 ] || [ "${s[1]}" -ne 0 ]; then
+        [ -s "$into/list" ] || return 1
+        # one file that vanished or can't be read must not cost all the others
+        problem "Some system files could not be read: $(grep -aE '^(tar|find): ' "$into/err" | grep -avE 'Exiting with|Error is not' | head -1 | cut -c1-160)"
+    fi
+    sed -n "s/^TOOLARGE \(.*\)/\1\t644\t$(( HCT_MAX_FILE + 1 ))/p" "$into/err" >> "$into/list"
+    chmod -R u+rwX,go-rwx "$into"
+}
+
+# _hct_store DEST CATEGORY PATH STATE PKG SECRET [COPY PERM SIZE]
+# Copy one file and note it down. COPY = already fetched by hct_read_as_root.
+_hct_store() {
+    local dest="$1" cat="$2" path="$3" state="$4" pkg="$5" sec="$6" copy="${7:-}"
+    local stored="-" perm="${8:--}" size="${9:-}" view max to src="$path"
+    HCT_N=$(( HCT_N + 1 )); view="view/$(printf '%04d' "$HCT_N").txt"
+    if [ -n "$copy" ]; then
+        if hct_secret "$path" || hct_secret "$copy"; then sec=1; fi
+    elif [ "${path#@}" = "$path" ]; then
+        copy="$path"
+        perm=$(stat -c %a "$path" 2>/dev/null || echo 644)
+        size=$(du -sb "$path" 2>/dev/null | cut -f1)
+    fi
+    max=$HCT_MAX_FILE
+    case "$cat" in "Vulkan layers"|"Installed by hand"*) max=$HCT_MAX_TREE ;; esac
+    if [ -n "$copy" ] && [ -r "$copy" ] && [ "$sec" = 0 ] && [ "$state" != "disabled" ] && [ "${size:-0}" -le "$max" ]; then
+        to="$dest/files$path"
+        mkdir -p "$(dirname "$to")"
+        if [ -d "$copy" ]; then cp -a "$copy" "$to" 2>/dev/null
+        else cp --preserve=mode,timestamps "$copy" "$to" 2>/dev/null; fi
+        if [ -e "$to" ]; then
+            chmod -R u+rwX "$to" 2>/dev/null     # so the report folder can be deleted
+            stored="files$path"
+        fi
+    fi
     [ -f "$dest/$stored" ] && src="$dest/$stored"
     if [ "$sec" = 1 ]; then
         echo "This file holds a password or a key, so it was not copied. Set it up again by hand on the new PC."
@@ -345,30 +377,36 @@ _hct_store() {
 
 # hc_backup_tweaks DEST — honours unticked entries ("@tweak:<path>")
 hc_backup_tweaks() {
-    local dest="$1" list cat path state pkg sec f
+    local dest="$1" list cat path state pkg sec perm size tmp f
+    local -a asroot=()
     if ! command -v pacman >/dev/null 2>&1; then
         warn "No pacman here — can't tell your changes from the defaults, skipped"; return 0
     fi
     list=$(mktemp); hc_list_tweaks > "$list"
     HCT_N=0
-    if grep -q $'\troot\t' "$list" && ! sudo true; then
-        problem "System tweaks only root can read (boot loader, sudoers): not included, no password was entered"
-    fi
     mkdir -p "$dest/view"; chmod 700 "$dest"; : > "$dest/tweaks.tsv"
     while IFS=$'\t' read -r cat path state pkg sec <&3; do
         is_excluded "@tweak:$path" && continue
-        if [ "$path" = "@boot" ]; then
-            while IFS= read -r f <&4; do
-                _hct_store "$dest" "$cat" "$f" added - 0
-            done 4< <(hct_boot_files sudo)
-        elif [ "$state" = "root" ]; then
-            while IFS= read -r f <&4; do
-                pacman -Qqo -- "$f" >/dev/null 2>&1 || _hct_store "$dest" "$cat" "$f" added - 0
-            done 4< <(sudo find "$path" -type f 2>/dev/null)
-        else
-            _hct_store "$dest" "$cat" "$path" "$state" "$pkg" "$sec"
-        fi
+        if [ "$state" = "root" ]; then asroot+=("$path"); continue; fi
+        _hct_store "$dest" "$cat" "$path" "$state" "$pkg" "$sec"
     done 3< "$list"
+    if [ ${#asroot[@]} -gt 0 ]; then
+        tmp="$dest/.root"
+        if hct_read_as_root "$tmp" "${asroot[@]}" && [ -f "$tmp/list" ]; then
+            # leave out what packages own, in one question instead of one per file
+            cut -f1 "$tmp/list" | sort -u > "$tmp/names"
+            pacman -Qlq 2>/dev/null | LC_ALL=C grep -aFxf "$tmp/names" > "$tmp/owned"
+            while IFS=$'\t' read -r f perm size <&3; do
+                grep -qxF -- "$f" "$tmp/owned" && continue
+                hct_ignored "$f" && continue
+                _hct_store "$dest" "$(hct_category "$f")" "$f" added - 0 "$tmp/files$f" "$perm" "$size"
+            done 3< "$tmp/list"
+        else
+            problem "System tweaks that only root can read (boot loader, sudoers, VMs) are not in the report"
+        fi
+        rm -rf "$tmp"
+        sort -t$'\t' -k1,1 -k2,2 -o "$dest/tweaks.tsv" "$dest/tweaks.tsv"
+    fi
     rm -f "$list"
     if [ "$HCT_N" -eq 0 ]; then rm -rf "$dest"; info "No system changes found"; return 0; fi
     hct_write_report "$dest"

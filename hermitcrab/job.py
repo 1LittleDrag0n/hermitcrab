@@ -8,11 +8,13 @@ deleted from the copy, which leaves the original pack untouched.
 from __future__ import annotations
 
 import os
+import pty
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -134,9 +136,46 @@ def restore_answers(result: ScanResult, checked: dict[str, bool], pack: Path,
     return ans
 
 
+class Terminal:
+    """A hidden terminal for the backend scripts.
+
+    Without a terminal, sudo remembers the password only for one parent process
+    and asks again for nearly every command. With one it asks once. Nothing is
+    typed into it and nothing in it is shown: output still comes through a pipe.
+    """
+
+    def __init__(self) -> None:
+        self.master, slave = pty.openpty()
+        self.path = os.ttyname(slave)
+        self._slave = slave              # keep it open until the script has its own
+        threading.Thread(target=self._drain, daemon=True).start()
+
+    def _drain(self) -> None:
+        try:
+            while os.read(self.master, 4096):
+                pass
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        for fd in (self._slave, self.master):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def in_terminal(script: Path, args: list[str]) -> list[str]:
+    """Command that takes its stdin (a Terminal) as controlling terminal, then
+    runs the script without any input, so nothing in it can sit and wait."""
+    return ["setsid", "-c", "-w", "bash", "-c", 'exec bash "$@" </dev/null', "hermitcrab",
+            str(script), *args]
+
+
 @dataclass
 class Job:
     title: str
+    script: str
     program: list[str]
     env: dict[str, str]
     runtime_dir: Path
@@ -164,8 +203,24 @@ def make_askpass(runtime: Path) -> str:
     return str(sh)
 
 
+def _sudo_for_others(runtime: Path) -> str:
+    """Programs that call sudo themselves (paru, makepkg) get the same dialog
+    and the same answer instead of waiting on a terminal nobody sees."""
+    real = shutil.which("sudo", path=system_env().get("PATH")) or "/usr/bin/sudo"
+    d = runtime / "bin"
+    d.mkdir()
+    sh = d / "sudo"
+    sh.write_text('#!/bin/sh\n[ -e "$KP_SUDO/denied" ] && exit 1\n'
+                  f'case "$1" in -n) ;; *) set -- -A "$@" ;; esac\nexec "{real}" "$@"\n')
+    sh.chmod(0o700)
+    return str(d)
+
+
 def _base_env(runtime: Path) -> dict[str, str]:
     env = system_env()
+    env["PATH"] = _sudo_for_others(runtime) + ":" + env.get("PATH", "/usr/bin")
+    env["KP_SUDO"] = str(runtime / "sudo")
+    env["GIT_TERMINAL_PROMPT"] = "0"
     env.update({
         "KP_GUI": "1",
         "KP_NONINTERACTIVE": "1",
@@ -173,6 +228,18 @@ def _base_env(runtime: Path) -> dict[str, str]:
         "TERM": "dumb",
     })
     return env
+
+
+def remove_tree(p: Path | str) -> None:
+    """rmtree that also removes read-only folders (Go's module cache etc.)."""
+    shutil.rmtree(p, ignore_errors=True)
+    if os.path.lexists(p):
+        for d, _dirs, _files in os.walk(p):
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
+        shutil.rmtree(p, ignore_errors=True)
 
 
 class WrongPassword(RuntimeError):
@@ -225,9 +292,9 @@ def build_backup_job(result: ScanResult, checked: dict[str, bool], dest: str,
             env["KP_DELETE_FOLDER"] = "yes"
             summary.append("folder deleted after the archive is verified")
         env["KP_ESTIMATE_BYTES"] = str(sel.ticked_bytes)
-    prog = ["setsid", "-w", "bash", str(scripts_dir() / script), *args]
+    path = scripts_dir() / script
     title = "Full backup" if result.mode == "migrate" else "Theme pack"
-    return Job(title=title, program=prog, env=env, runtime_dir=runtime,
+    return Job(title=title, script=str(path), program=in_terminal(path, args), env=env, runtime_dir=runtime,
                output_hint=dest or str(Path.home()), cleanup=cleanup,
                summary=summary)
 
@@ -253,12 +320,17 @@ def _decrypt_extract(src: Path, work: Path, password: str) -> None:
         raise RuntimeError("gpg is not installed — it's needed to open "
                            "password-protected backups (sudo pacman -S gnupg)")
     # stderr goes to temp files so neither process can block on a full pipe
-    with tempfile.TemporaryFile() as ge, tempfile.TemporaryFile() as te:
+    # An empty private GnuPG folder: old options in ~/.gnupg must not decide
+    # whether a backup can be opened.
+    with tempfile.TemporaryFile() as ge, tempfile.TemporaryFile() as te, \
+            tempfile.TemporaryDirectory(prefix="hc-gpg-", dir=os.environ.get("XDG_RUNTIME_DIR"),
+                                        ignore_cleanup_errors=True) as gh:
+        genv = system_env(GNUPGHOME=gh)
         gpg = subprocess.Popen(
-            ["gpg", "--batch", "--quiet", "--no-symkey-cache", "--pinentry-mode", "loopback",
+            ["gpg", "--no-options", "--batch", "--quiet", "--no-symkey-cache", "--pinentry-mode", "loopback",
              "--passphrase-fd", "0", "--decrypt", str(src)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=ge, env=system_env())
-        tar = subprocess.Popen(["tar", "-xzf", "-", "-C", str(work)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=ge, env=genv)
+        tar = subprocess.Popen(["tar", "-xpzf", "-", "-C", str(work)],
                                stdin=gpg.stdout, stderr=te, env=system_env())
         gpg.stdout.close()                 # tar owns the read end now
         try:
@@ -267,6 +339,7 @@ def _decrypt_extract(src: Path, work: Path, password: str) -> None:
         except BrokenPipeError:
             pass
         g, t = gpg.wait(), tar.wait()
+        subprocess.run(["gpgconf", "--kill", "all"], env=genv, capture_output=True)
         ge.seek(0); te.seek(0)
         gpg_err = ge.read().decode(errors="replace")
         tar_err = te.read().decode(errors="replace")
@@ -295,25 +368,25 @@ def prepare_pack(source: str, progress=lambda m: None,
     work.chmod(0o700)
     if src.is_file() and is_encrypted(str(src)):
         if not password:
-            shutil.rmtree(work, ignore_errors=True)
+            remove_tree(work)
             raise WrongPassword("This backup is password protected")
         progress("Unlocking and extracting the archive…")
         try:
             _decrypt_extract(src, work, password)
         except Exception:
-            shutil.rmtree(work, ignore_errors=True)
+            remove_tree(work)
             raise
     elif src.is_file():
         progress("Extracting the archive…")
         r = subprocess.run(["tar", "-xzf", str(src), "-C", str(work)],
                            capture_output=True, text=True, env=system_env())
         if r.returncode != 0:
-            shutil.rmtree(work, ignore_errors=True)
+            remove_tree(work)
             raise RuntimeError(f"Could not extract: {r.stderr.strip()[:300]}")
     if src.is_file():
         subs = [p for p in work.iterdir() if p.is_dir()]
         if len(subs) != 1:
-            shutil.rmtree(work, ignore_errors=True)
+            remove_tree(work)
             raise RuntimeError("This archive doesn't look like a HermitCrab pack")
         return subs[0], work
     if not src.is_dir():
@@ -322,11 +395,11 @@ def prepare_pack(source: str, progress=lambda m: None,
     dst = work / src.name
     r = subprocess.run(["cp", "-al", str(src), str(dst)], capture_output=True, text=True, env=system_env())
     if r.returncode != 0:
-        shutil.rmtree(dst, ignore_errors=True)
+        remove_tree(dst)
         progress("Different drive — making a full copy (this can take a while)…")
         r = subprocess.run(["cp", "-a", str(src), str(dst)], capture_output=True, text=True, env=system_env())
         if r.returncode != 0:
-            shutil.rmtree(work, ignore_errors=True)
+            remove_tree(work)
             raise RuntimeError(f"Could not copy the pack: {r.stderr.strip()[:300]}")
     return dst, work
 
@@ -351,7 +424,7 @@ def build_restore_job(result: ScanResult, checked: dict[str, bool], pack: Path,
         if not str(pp.resolve()).startswith(str(pack.resolve())):
             continue          # never delete outside the working copy
         if pp.is_dir() and not pp.is_symlink():
-            shutil.rmtree(pp, ignore_errors=True)
+            remove_tree(pp)
         elif pp.exists() or pp.is_symlink():
             pp.unlink()
     drop = set(sel.exclude_pkgs)
@@ -363,8 +436,8 @@ def build_restore_job(result: ScanResult, checked: dict[str, bool], pack: Path,
     answers = restore_answers(result, checked, pack, switch_sddm, ignore_mismatch)
     env["KP_ANSWERS_FILE"] = _write(runtime / "answers.tsv",
                                     [f"{pat}\t{a}" for pat, a in answers])
-    prog = ["setsid", "-w", "bash", str(scripts_dir() / "kde-restore.sh"), str(pack)]
-    return Job(title="Restore", program=prog, env=env, runtime_dir=runtime,
+    path = scripts_dir() / "kde-restore.sh"
+    return Job(title="Restore", script=str(path), program=in_terminal(path, [str(pack)]), env=env, runtime_dir=runtime,
                output_hint=str(Path.home()), cleanup=[runtime, work_root],
                summary=_summary(sel, "restore"))
 

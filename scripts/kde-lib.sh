@@ -9,6 +9,10 @@
 : "${USER:=$(id -un)}"; export USER
 : "${HOME:=$(getent passwd "$USER" | cut -d: -f6)}"; export HOME
 
+# Settings from someone's shell that change what cd, tar and grep do
+unset CDPATH TAR_OPTIONS GREP_OPTIONS POSIXLY_CORRECT BASH_ENV GZIP 2>/dev/null
+umask 022
+
 # ── Colours ───────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; BLUE='\033[0;34m'; BOLD='\033[1m'; NC='\033[0m'
@@ -34,12 +38,21 @@ kp_print_problems() {
     echo ""
     echo -e "${BOLD}${RED}  $n problem(s) — these did not work:${NC}"
     sed 's/^/    • /' "$KP_PROBLEMS"
+    if grep -q "Permission denied" "$KP_PROBLEMS"; then
+        echo ""
+        echo "    \"Permission denied\" means a file in your home doesn't belong to you, usually because"
+        echo "    a program once ran as root. To take it back:  sudo chown -R $USER: 'the path above'"
+    fi
 }
 
 # Send all output to the screen and a log. kp_end_log waits until the last
 # line has really been written: without it the end of the output can get lost.
 KP_TEE=""
-kp_start_log() { exec > >(exec tee -a "$1") 2>&1; KP_TEE=$!; }
+# tee ignores a cancel: it ends when the script does. If it went first, the
+# script would die on its next line of output, before it has cleaned up.
+kp_start_log() { exec > >(trap '' TERM INT HUP; exec tee -a "$1") 2>&1; KP_TEE=$!; }
+# First line of every clean-up: from here on nothing may interrupt it.
+kp_no_interrupt() { trap '' PIPE TERM INT HUP; }
 kp_end_log() {
     [ -n "$KP_TEE" ] || return 0
     local pipe fd i
@@ -95,9 +108,32 @@ ask() {
 #                   the GUI passes every app folder explicitly instead.
 # SUDO_ASKPASS      when set, sudo uses it — a password dialog instead of a tty.
 
-if [ -n "${SUDO_ASKPASS:-}" ]; then
-    sudo() { command sudo -A "$@"; }
-fi
+# ── Administrator rights: asked once per run ──────────────────────────────────
+# The first sudo asks for the password. After that the permission is kept
+# alive, and saying no (or closing the dialog) counts for the whole run.
+# The state is a folder, because loops and pipes run in subshells.
+KP_SUDO="${KP_SUDO:-${XDG_RUNTIME_DIR:-/tmp}/hermitcrab-sudo-$$}"      # $$ is the same in subshells
+export KP_SUDO
+kp_sudo_real() { if [ -n "${SUDO_ASKPASS:-}" ]; then command sudo -A "$@"; else command sudo "$@"; fi; }
+kp_sudo_start() {        # kp_sudo_start "what it is for"
+    [ -e "$KP_SUDO/ok" ] && return 0
+    [ -e "$KP_SUDO/denied" ] && return 1
+    mkdir -p -m 700 "$KP_SUDO"
+    [ -n "${1:-}" ] && info "Your password is needed once: $1"
+    if ! kp_sudo_real -v; then
+        : > "$KP_SUDO/denied"
+        problem "No administrator password was given, so steps that need it were skipped"
+        return 1
+    fi
+    : > "$KP_SUDO/ok"
+    # sudo forgets after a few minutes, and a big copy takes longer
+    (   while [ -e "$KP_SUDO/ok" ] && kill -0 $$ 2>/dev/null; do
+            command sudo -n -v 2>/dev/null
+            for _ in $(seq 40); do [ -e "$KP_SUDO/ok" ] || exit 0; sleep 1; done
+        done ) </dev/null >/dev/null 2>&1 &
+}
+sudo() { kp_sudo_start || return 1; kp_sudo_real "$@"; }
+kp_sudo_end() { rm -rf "${KP_SUDO:?}"; }
 
 KP_EXCLUDES=()
 declare -A KP_COPIED=()     # excluded only because another section copied it
@@ -161,11 +197,47 @@ _kp_rsync_exclude() {
     esac
 }
 
+# Only one HermitCrab job per user: two would write into each other's files.
+# (A pid, not flock: plasmashell, started by a restore, would inherit the lock.)
+KP_LOCK="$HOME/.local/state/hermitcrab/running"
+kp_only_one() {
+    local pid
+    mkdir -p "$(dirname "$KP_LOCK")"
+    for _ in 1 2; do
+        if (set -o noclobber; echo $$ > "$KP_LOCK") 2>/dev/null; then return 0; fi
+        pid=$(cat "$KP_LOCK" 2>/dev/null)
+        [ -n "$pid" ] || { sleep 0.3; pid=$(cat "$KP_LOCK" 2>/dev/null); }
+        if [ -n "$pid" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "kde-\(migrate\|themepack\|restore\)"; then
+            error "HermitCrab is already running a backup or restore (process $pid). Wait until it's done."
+            return 1
+        fi
+        rm -f "$KP_LOCK"          # left by a run that was killed
+    done
+    return 1
+}
+kp_only_one_end() { [ "$(cat "$KP_LOCK" 2>/dev/null)" = "$$" ] && rm -f "$KP_LOCK"; return 0; }
+
+# kp_mounts_in FOLDER — mount points below it (without touching them)
+kp_mounts_in() {
+    local m
+    while read -r _ _ _ _ m _; do
+        m=$(printf '%b' "$m")          # spaces are written as \040
+        case "$m" in "$1"/*) printf '%s\n' "$m" ;; esac
+    done < /proc/self/mountinfo
+}
+
 # _kp_tree SRC-FOLDER DST-FOLDER — merge SRC into DST, minus excluded entries.
 # Excluded children are skipped DURING the copy (rsync) so an unticked 8 GB
 # cache is never read, not copied and deleted afterwards.
 _kp_tree() {
     local src="$1" dst="$2" r rc=0
+    # A drive or network folder mounted somewhere inside isn't part of this
+    # folder: it could be terabytes, or hang when the server is gone.
+    while IFS= read -r r; do
+        is_excluded "$r" && continue
+        KP_EXCLUDES+=("$r")
+        problem "$(_kp_short "$r") is a mounted drive or network folder, so it was not copied"
+    done < <(kp_mounts_in "$src")
     local -a rel=() args=()
     while IFS= read -r r; do [ -n "$r" ] && rel+=("$r"); done < <(_kp_excluded_children "$src")
     mkdir -p "$dst" || { problem "$(_kp_short "$src"): could not create $dst"; return 4; }
@@ -303,29 +375,46 @@ safe_copy_dir() {
 KP_UNDO=""
 KP_OLD_HOME=""
 
-# Keep the files DST already has and SRC would replace.
+# Keep what DST already has and SRC would replace. Something of another kind in
+# the way (a file where a folder has to go) is moved out, or nothing would fit.
 _kp_keep_old() {
-    local src="$1" dst="$2" keep
+    local src="$1" dst="$2" keep list kind f
     [ -n "$KP_UNDO" ] || return 0
     case "$dst" in "$HOME"/*|"$HOME") ;; *) return 0 ;; esac
     keep="$KP_UNDO/home${dst#"$HOME"}"
     if [ -d "$src" ] && [ ! -L "$src" ]; then
+        if { [ -e "$dst" ] || [ -L "$dst" ]; } && [ ! -d "$dst" ]; then _kp_move_away "$dst" "$keep"; return 0; fi
         [ -d "$dst" ] || return 0
-        local list; list=$(mktemp)
-        (cd "$src" && find . ! -type d -print0) | while IFS= read -r -d '' f; do
-            { [ -e "$dst/$f" ] || [ -L "$dst/$f" ]; } && ! cmp -s "$src/$f" "$dst/$f" && printf '%s\0' "$f"
-        done > "$list"
+        list=$(mktemp)
+        (cd "$src" && find . -mindepth 1 -printf '%y%P\0') | while IFS= read -r -d '' f; do
+            kind="${f:0:1}"; f="${f:1}"
+            [ -e "$dst/$f" ] || [ -L "$dst/$f" ] || continue
+            if [ "$kind" = d ]; then
+                [ -d "$dst/$f" ] || _kp_move_away "$dst/$f" "$keep/$f"
+            elif [ -d "$dst/$f" ]; then
+                _kp_move_away "$dst/$f" "$keep/$f"
+            elif ! cmp -s "$src/$f" "$dst/$f"; then
+                printf './%s\0' "$f" >> "$list"
+            fi
+        done
         if [ -s "$list" ]; then
             mkdir -p "$keep"
             (cd "$dst" && xargs -0 cp -a --parents -t "$keep") < "$list" 2>/dev/null || \
-                problem "$(_kp_short "$dst"): your previous files could not be kept"
+                problem "$(_kp_short "$dst"): some of your previous files could not be kept"
         fi
         rm -f "$list"
+    elif [ -d "$dst" ]; then
+        _kp_move_away "$dst" "$keep"
     elif [ -e "$dst" ] || [ -L "$dst" ]; then
         cmp -s "$src" "$dst" && return 0
-        mkdir -p "$(dirname "$keep")" && cp -a "$dst" "$keep" || \
+        mkdir -p "$(dirname "$keep")" && cp -a "$dst" "$keep" 2>/dev/null || \
             problem "$(_kp_short "$dst"): your previous file could not be kept"
     fi
+}
+_kp_move_away() {
+    mkdir -p "$(dirname "$2")" && mv -T "$1" "$2" 2>/dev/null && \
+        info "In the way, moved to the undo folder: $(_kp_short "$1")"
+    return 0       # if it can't be moved, the copy itself reports the problem
 }
 
 # Text files that name the old home folder (wallpaper, autostart, app paths)
@@ -362,7 +451,7 @@ safe_restore() {
         _kp_fix_home "$src" "$dst"
     else
         mkdir -p "$(dirname "$dst")"
-        _kp_copy "$name" cp -a --remove-destination "$src" "$dst" || return 0
+        _kp_copy "$name" cp -aT --remove-destination "$src" "$dst" || return 0
         _kp_fix_home "$src" "$dst"
     fi
     success "Restored: $name"
@@ -376,7 +465,9 @@ _kp_merge() {
     local -a keep=()
     cp --help 2>/dev/null | grep -q -- --keep-directory-symlink && keep=(--keep-directory-symlink)
     (cd "$1" && find . -type d -print0) | while IFS= read -r -d '' d; do
-        [ -d "$2/$d" ] && printf '%s %s\0' "$(stat -Lc %a "$2/$d")" "$d"
+        [ -d "$2/$d" ] || continue
+        printf '%s %s\0' "$(stat -Lc %a "$2/$d")" "$d"
+        [ -w "$2/$d" ] || chmod u+w "$2/$d" 2>/dev/null     # put back below
     done > "$modes"
     cp -a --remove-destination ${keep[@]+"${keep[@]}"} "$1/." "$2/"; rc=$?
     while IFS= read -r -d '' m; do chmod "${m%% *}" "$2/${m#* }"; done < "$modes"
@@ -1084,10 +1175,43 @@ _kp_gpg_pass() {
     fi
 }
 
+# gpg with a private, empty setup. Old options in someone's ~/.gnupg (or an
+# agent that refuses passwords from programs) must not decide whether a backup
+# can be locked or opened.
+KP_GPGHOME="${XDG_RUNTIME_DIR:-/tmp}/hermitcrab-gpg-$$"
+kp_gpg() {
+    [ -d "$KP_GPGHOME" ] || mkdir -p -m 700 "$KP_GPGHOME"
+    GNUPGHOME="$KP_GPGHOME" command gpg --no-options "$@"
+}
+kp_gpg_end() {
+    [ -d "$KP_GPGHOME" ] || return 0
+    GNUPGHOME="$KP_GPGHOME" gpgconf --kill all >/dev/null 2>&1
+    rm -rf "${KP_GPGHOME:?}"
+}
+# Lock and open a few bytes: better to fail now than after an hour of copying.
+kp_gpg_works() {
+    local -a pass=(); mapfile -t pass < <(_kp_gpg_pass)
+    [ ${#pass[@]} -gt 0 ] || return 0
+    [ "$(echo hermitcrab | kp_gpg "${pass[@]}" --symmetric --cipher-algo AES256 2>/dev/null | \
+         kp_gpg --quiet "${pass[@]}" --decrypt 2>/dev/null)" = hermitcrab ]
+}
+
+# rm -rf that also gets rid of read-only folders (Go's module cache, some app
+# stores). Without this an unlocked working copy could stay on the disk.
+kp_rmtree() {
+    [ -n "${1:-}" ] && [ "$1" != / ] && [ "$1" != "$HOME" ] || return 1
+    rm -rf -- "$1" 2>/dev/null
+    if [ -e "$1" ]; then
+        find "$1" -type d ! -perm -700 -exec chmod u+rwx {} + 2>/dev/null
+        rm -rf -- "$1"
+    fi
+    [ ! -e "$1" ]
+}
+
 # kp_make_archive <folder> <archive> <encrypt yes|no>
 kp_make_archive() {
     local folder="$1" archive="$2" enc="$3"
-    local -a tar_args=(-cz --exclude='*/.snapshots/*' --warning=no-file-changed
+    local -a tar_args=(-czS --exclude='*/.snapshots/*' --warning=no-file-changed
                        -C "$(dirname "$folder")" "$(basename "$folder")")
     # tar notes the owner's name on every file; a pack for others must not
     [ "${KP_TAR_OWNER:-}" = anonymous ] && tar_args=(--owner=user:1000 --group=user:1000 "${tar_args[@]}")
@@ -1105,7 +1229,7 @@ kp_make_archive() {
     mapfile -t pass < <(_kp_gpg_pass)
     local errf; errf=$(mktemp)
     tar -f - "${tar_args[@]}" 2>"$errf.tar" | \
-        gpg --yes --no-symkey-cache "${pass[@]}" --symmetric --cipher-algo AES256 \
+        kp_gpg --yes --no-symkey-cache "${pass[@]}" --symmetric --cipher-algo AES256 \
             --s2k-digest-algo SHA512 --s2k-mode 3 --s2k-count 65011712 \
             --compress-algo none --output "$archive" 2>"$errf"
     local s=("${PIPESTATUS[@]}")
@@ -1128,7 +1252,7 @@ kp_verify_archive() {
     local -a cmp=(tar -dzv --quoting-style=literal -C "$(dirname "$folder")" -f -)
     if [[ "$archive" == *.gpg ]]; then
         local -a pass=(); mapfile -t pass < <(_kp_gpg_pass)
-        gpg --quiet --no-symkey-cache "${pass[@]}" --decrypt "$archive" 2>/dev/null | LC_ALL=C "${cmp[@]}" > "$t/got" 2>"$t/err"
+        kp_gpg --quiet --no-symkey-cache "${pass[@]}" --decrypt "$archive" 2>/dev/null | LC_ALL=C "${cmp[@]}" > "$t/got" 2>"$t/err"
     else
         cat "$archive" | LC_ALL=C "${cmp[@]}" > "$t/got" 2>"$t/err"
     fi
@@ -1158,7 +1282,7 @@ kp_extract_archive() {
             local -a pass=()
             mapfile -t pass < <(_kp_gpg_pass)
             local errf; errf=$(mktemp)
-            gpg --quiet --no-symkey-cache "${pass[@]}" --decrypt "$archive" 2>"$errf" | tar -xzf - -C "$into"
+            kp_gpg --quiet --no-symkey-cache "${pass[@]}" --decrypt "$archive" 2>"$errf" | tar -xpzf - -C "$into"
             local s=("${PIPESTATUS[@]}")
             if [ "${s[0]}" -ne 0 ]; then
                 if grep -qiE 'bad (key|passphrase)|decryption failed' "$errf"; then
@@ -1169,7 +1293,7 @@ kp_extract_archive() {
             rm -f "$errf"
             [ "${s[1]}" -eq 0 ]
             ;;
-        *)  tar -xzf "$archive" -C "$into" || return 1 ;;   # tar's own 2 would mean "wrong password"
+        *)  tar -xpzf "$archive" -C "$into" || return 1 ;;   # tar's own 2 would mean "wrong password"
     esac
 }
 

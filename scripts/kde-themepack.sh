@@ -12,6 +12,7 @@
 
 set -uo pipefail
 
+unset CDPATH
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=kde-lib.sh
 source "$SCRIPT_DIR/kde-lib.sh" || { echo "kde-lib.sh not found next to this script"; exit 1; }
@@ -25,14 +26,20 @@ fi
 KP_PROBLEMS=$(mktemp)
 STAGED=no
 _pack_exit() {
+    kp_no_interrupt
     cleanup_owner_cache
     [ "${ARCHIVING:-no}" = yes ] && rm -f "$ARCHIVE"
-    [ "$STAGED" = yes ] && rm -rf "$OUT"
+    [ "$STAGED" = yes ] && kp_rmtree "$OUT"
     rm -f "$KP_PROBLEMS"
+    kp_sudo_end
+    kp_gpg_end
+    kp_only_one_end
     kp_end_log
 }
+kp_only_one || exit 1
 trap _pack_exit EXIT
 trap 'exit 143' TERM
+trap 'exit 141' PIPE      # the app that shows the output is gone
 trap 'exit 130' INT
 trap 'exit 129' HUP
 
@@ -111,7 +118,7 @@ if detect_tier3 "$TIER3"; then
     echo ""
     if ! ask "Continue building the pack anyway?"; then
         info "Aborted."
-        rm -rf "$OUT"
+        kp_rmtree "$OUT"
         exit 0
     fi
 else

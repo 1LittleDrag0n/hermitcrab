@@ -6,7 +6,9 @@ terminal. The password goes to sudo's stdin and nowhere else.
 
 from __future__ import annotations
 
+import os
 import sys
+from pathlib import Path
 
 
 def main(argv: list[str]) -> int:
@@ -14,16 +16,30 @@ def main(argv: list[str]) -> int:
 
     from .ui import theme
 
+    # sudo calls this again after a wrong password
+    state = Path(os.environ.get("KP_SUDO") or "/nonexistent")
+    tried = state / "tried"
+    if (state / "ok").exists():
+        text = "sudo on this PC is set up to ask for the password every time."
+    elif tried.exists():
+        text = "That password didn't work. Please try again."
+    else:
+        text = ("HermitCrab needs your password for the parts that belong to the system\n"
+                "(Wi-Fi, login screen, packages). You are asked once for the whole run.")
+    try:
+        tried.touch()
+    except OSError:
+        pass
+
     app = QApplication.instance() or QApplication(sys.argv[:1])
     theme.apply(app)
     prompt = " ".join(argv).strip() or "Password:"
-    text, ok = QInputDialog.getText(
+    answer, ok = QInputDialog.getText(
         None, "HermitCrab — administrator access",
-        "HermitCrab needs your password for a step that changes system files\n"
-        "(login screen, Wi-Fi, packages).\n\n" + prompt,
+        text + "\n\n" + prompt,
         QLineEdit.Password)
     if not ok:
         return 1
-    sys.stdout.write(text + "\n")
+    sys.stdout.write(answer + "\n")
     sys.stdout.flush()
     return 0

@@ -790,18 +790,19 @@ class MainWindow(QMainWindow):
         self.archive_path = ""
         self.tweaks_dir = ""
         self.problems: list[str] = []
+        self.errors: list[str] = []
         self.cancelled = False
         self._buf = ""
         self.run_title.setText(f"{j.title} in progress…")
         self.run_step.setText(" · ".join(j.summary))
-        script = Path(j.program[3]) if len(j.program) > 3 else None
         try:
-            self._headers_total = max(1, script.read_text().count('header "')) if script else 1
+            self._headers_total = max(1, Path(j.script).read_text().count('header "'))
         except OSError:
             self._headers_total = 1
         self._headers_seen = 0
         self.run_bar.setRange(0, self._headers_total)
         self.run_bar.setValue(0)
+        self.btn_cancel.setEnabled(True)
         for b, vis in [(self.btn_cancel, True), (self.btn_open, False),
                        (self.btn_old_tweaks, False),
                        (self.btn_savelog, False), (self.btn_home, False)]:
@@ -814,10 +815,11 @@ class MainWindow(QMainWindow):
             env.insert(k, v)
         self.proc.setProcessEnvironment(env)
         self.proc.setProcessChannelMode(QProcess.MergedChannels)
-        self.proc.setStandardInputFile(QProcess.nullDevice())
+        self.term = job.Terminal()
+        self.proc.setStandardInputFile(self.term.path)
         self.proc.readyReadStandardOutput.connect(self._read_output)
         self.proc.finished.connect(self._finished)
-        self._append(f"$ {' '.join(j.program[2:])}\n", "#888")
+        self._append(f"$ {' '.join(['bash'] + j.program[j.program.index(j.script):])}\n", "#888")
         self.proc.start(j.program[0], j.program[1:])
 
     def _read_output(self) -> None:
@@ -859,6 +861,7 @@ class MainWindow(QMainWindow):
             colour = "#c08a00"
         elif s.startswith("[ERR]"):
             colour = "#c0392b"
+            self.errors.append(s.removeprefix("[ERR]").strip())
         elif s.startswith("[SKIP]"):
             colour = "#3b7dd8"
         elif s.startswith("?"):
@@ -888,8 +891,12 @@ class MainWindow(QMainWindow):
             os.killpg(pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
             self.proc.terminate()
-        QTimer.singleShot(5000, lambda: self.proc and self.proc.state() != QProcess.NotRunning
-                          and self.proc.kill())
+        self.btn_cancel.setEnabled(False)
+        self.run_title.setText("Stopping and cleaning up…")
+        # Killing it outright would leave the unlocked working copy on the disk,
+        # and deleting that can take a while. Only for a script that is stuck.
+        QTimer.singleShot(180000, lambda p=self.proc: p is self.proc and
+                          p.state() != QProcess.NotRunning and p.kill())
 
     def _finished(self, code: int, status) -> None:
         self._read_output()          # whatever arrived together with the exit
@@ -941,11 +948,11 @@ class MainWindow(QMainWindow):
                 j.title, "<b>You stopped it.</b> No archive was made."))
         elif code == 3:
             self.run_banner.show_kind("warn", "<b>Stopped before anything was changed.</b> "
-                                      "The end of the log says why.")
+                                      + (self._why() or "The end of the log says why."))
         else:
-            self.run_banner.show_kind("error", f"<b>{j.title} failed</b> (exit code {code}). "
-                                      + ("There is no usable archive." if j.title != "Restore" else
-                                         "") + (self._problem_list() or " The log below shows where."))
+            self.run_banner.show_kind("error", f"<b>{j.title} failed.</b> "
+                                      + ("There is no usable archive. " if j.title != "Restore" else "")
+                                      + (self._why() + self._problem_list() or "The log below shows where."))
         self.run_title.setText(f"{j.title} " + ("finished with problems" if partial else
                                                 "done" if ok else "stopped"))
         for b, vis in [(self.btn_cancel, False), (self.btn_open, j.title != "Restore"),
@@ -953,9 +960,14 @@ class MainWindow(QMainWindow):
                        (self.btn_savelog, True), (self.btn_home, True)]:
             b.setVisible(vis)
         self._run_cleanup(j)
+        self.term.close()
         self.proc = None
         if ok and self.tweaks_dir:
             QTimer.singleShot(0, self._show_restored_tweaks)
+
+    def _why(self) -> str:
+        """What the script said when it gave up."""
+        return "<br>" + "<br>".join(html.escape(e) for e in self.errors[-3:]) if self.errors else ""
 
     def _problem_list(self) -> str:
         if not self.problems:
@@ -998,7 +1010,7 @@ class MainWindow(QMainWindow):
 
     def _run_cleanup(self, j: job.Job | None) -> None:
         for p in (j.cleanup if j else []):
-            shutil.rmtree(p, ignore_errors=True)
+            job.remove_tree(p)
 
     def _result_folder(self) -> str:
         if self.archive_path and Path(self.archive_path).exists():
@@ -1024,7 +1036,7 @@ class MainWindow(QMainWindow):
     # ── lifecycle ────────────────────────────────────────────────────────────
     def _cleanup_work(self) -> None:
         if self.work_root:
-            shutil.rmtree(self.work_root, ignore_errors=True)
+            job.remove_tree(self.work_root)
             self.work_root = None
 
     def closeEvent(self, ev) -> None:
@@ -1037,7 +1049,8 @@ class MainWindow(QMainWindow):
                 os.killpg(self.proc.processId(), signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
                 pass
-            self.proc.waitForFinished(5000)
+            self.setCursor(Qt.WaitCursor)
+            self.proc.waitForFinished(60000)
             self._run_cleanup(self.current_job)
         self._cleanup_work()
         ev.accept()

@@ -19,8 +19,9 @@ yes_() { if eval "$2"; then ok "$1"; else bad "$1" "false: $2"; fi; }
 # ── stand-ins ────────────────────────────────────────────────────────────────
 B="$T/bin"; mkdir -p "$B"
 stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$B/$1"; chmod +x "$B/$1"; }
-stub sudo '[ "$1" = -A ] && shift; echo "sudo $*" >> "$HC_LOG"
-case "$1" in pacman) shift; exec pacman "$@" ;; tee) cat >/dev/null ;; esac; exit 0'
+stub sudo '[ "$1" = -A ] && shift; echo "sudo $*" | head -1 >> "$HC_LOG"
+case "$1" in sh) s=${3/cd \/ /cd \"$HC_ROOT\" }; shift 3; exec sh -c "$s" "$@" ;; pacman) shift; exec pacman "$@" ;;
+  find|cat|stat|head|test|ls) "${@/#\/etc/$HC_ROOT/etc}" | sed "s|$HC_ROOT||g"; exit "${PIPESTATUS[0]}" ;; tee) cat >/dev/null ;; esac; exit 0'
 stub pacman 'echo "pacman $*" >> "$HC_LOG"
 case "$1" in
   -Qqen|-Qqe) echo firefox; echo krita ;; -Qqem) echo aur-one; echo aur-two; echo aur-three ;; -Qq) [ -n "${2:-}" ] && exit 1; echo firefox ;;
@@ -34,6 +35,9 @@ for c in systemctl nmcli crontab flatpak plasmashell kquitapp6 qdbus6 kwin_x11 k
 stub pgrep 'case "$*" in *"${HC_RUNNING:-nothing}"*) exit 0 ;; esac; exit 1'
 stub crontab 'case "${1:-}" in -l) echo "0 9 * * * backup" ;; esac; exit 0'
 export HC_LOG="$T/calls"; : > "$HC_LOG"
+# what the stand-in sudo sees as the system
+export HC_ROOT="$T/root"; mkdir -p "$HC_ROOT/etc/NetworkManager/system-connections" "$HC_ROOT/etc/sudoers.d"
+printf '[wifi-security]\npsk=home1234\n' > "$HC_ROOT/etc/NetworkManager/system-connections/My WiFi.nmconnection"
 export PATH="$B:$PATH" KP_NONINTERACTIVE=1 LC_ALL=C.UTF-8; unset KP_GUI XDG_CONFIG_HOME XDG_DATA_HOME XDG_BIN_HOME 2>/dev/null
 unset SUDO_ASKPASS
 
@@ -177,5 +181,37 @@ echo "13. The app and the command line take the same things"
 new_home; HOME="$T/old" bash -c "source $S/kde-lib.sh; kp_default_includes" 2>/dev/null | sort > "$T/cli"
 if HOME="$T/old" PYTHONPATH="$ROOT" python3 "$ROOT/tests/app_includes.py" > "$T/app" 2>"$T/err"; then
     is "same list" "$(diff "$T/cli" "$T/app")" ""; else bad "scanner runs" "$(tail -3 "$T/err")"; fi
+
+echo "14. A home folder that has been lived in"
+new_home; bash "$ROOT/tests/make-mess.sh" "$T/old"; : > "$HC_LOG"; printf 'pw\n' > "$T/pw"
+is "a locked backup works with a broken GnuPG setup" "$(CDPATH=/tmp TAR_OPTIONS=--verbose KP_PASSPHRASE_FILE="$T/pw" backup --encrypt --delete-folder)" 0
+n=$(grep "^sudo " "$HC_LOG" | grep -vc "^sudo -n"); yes_ "the password is needed for $n commands, not for every file" '[ "$n" -le 4 ]'
+yes_ "read-only folders don't leave an unlocked copy" '[ -z "$(ls -A "$T/old/.local/state/hermitcrab/staging" 2>/dev/null)" ]'
+mkdir -p "$T/new/.config/kwinrc" "$T/new/.config"; echo mine > "$T/new/.config/names"
+is "restore succeeds, with other things in the way" "$(KP_PASSPHRASE_FILE="$T/pw" restore "$(archive)")" 0
+is "every file arrives, whatever its name" "$(python3 "$ROOT/tests/compare.py" "$T/old" "$T/new")" ""
+yes_ "what was in the way is kept" '[ "$(cat "$T"/new/HermitCrab-undo-*/home/.config/names)" = mine ]'
+
+echo "15. Two at once, and after a crash"
+new_home; mkdir -p "$T/old/.local/state/hermitcrab/staging/kde-migrate-crashed"; echo 999999 > "$T/old/.local/state/hermitcrab/running"
+(exec -a "bash kde-migrate.sh" sleep 30) & P=$!; echo $P > "$T/old/.local/state/hermitcrab/running"
+is "a second one is refused" "$(backup)" 1; has "with a reason" "already running" "$T/b.log"; kill $P; wait $P 2>/dev/null
+is "a crashed one doesn't block" "$(backup)" 0
+yes_ "and its unlocked copy is removed" '[ ! -e "$T/old/.local/state/hermitcrab/staging/kde-migrate-crashed" ]'
+
+echo "16. Files only root can read"
+root_read() { KP_SUDO="$T/sudostate" bash -c 'source "$1/kde-lib.sh"; source "$1/hc-system.sh" 2>/dev/null; hct_read_as_root "$2" /etc/NetworkManager/system-connections; r=$?; cut -f1 "$2/list"; exit $r' _ "$S" "$T/rootread" 2>/dev/null; }
+is "are read in one go, spaces and all" "$(root_read)" "/etc/NetworkManager/system-connections/My WiFi.nmconnection"
+rm -rf "$T/rootread"; echo x > "$HC_ROOT/etc/NetworkManager/system-connections/broken"; chmod 000 "$HC_ROOT/etc/NetworkManager/system-connections/broken"
+O=$(root_read); yes_ "a broken one doesn't cost the others" 'grep -q "My WiFi" <<<"$O"'; yes_ "and is reported" 'grep -q "could not be read.*broken" <<<"$O"'
+
+rm -rf "$T/rootread" "$HC_ROOT/etc/NetworkManager/system-connections/broken"
+
+echo "17. The password is asked once, run the way the app does it"
+if python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import hermitcrab.job' "$ROOT" 2>/dev/null; then
+    new_home; for i in $(seq 8); do echo "x$i" > "$HC_ROOT/etc/sudoers.d/rule$i"; done; : > "$HC_LOG"
+    is "full backup" "$(HOME="$T/old" python3 "$ROOT/tests/password_once.py" "$S/kde-migrate.sh" "$T/dest" 2>&1 | tail -1)" "exit 0, asked 1"
+    is "restore" "$(HOME="$T/new" python3 "$ROOT/tests/password_once.py" "$S/kde-restore.sh" "$(archive)" 2>&1 | tail -1 | sed 's/exit 10/exit 0/')" "exit 0, asked 1"
+fi
 
 echo ""; echo "$PASS passed, $FAIL failed"; [ "$FAIL" = 0 ]

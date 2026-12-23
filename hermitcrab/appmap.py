@@ -71,6 +71,8 @@ HEAVY_SUBDIRS: dict[str, str] = {
     "~/.local/share/lutris/runners": "Downloaded runners",
     "~/.local/share/PrismLauncher/instances": "Minecraft instances",
     "~/.local/share/DaVinciResolve/CacheClip": "Render cache",
+    "~/.local/share/containers/storage": "Podman containers: can't be copied as files. Pull the images "
+                                         "again, save volumes with 'podman volume export'",
 }
 
 # Apps whose data is handled elsewhere (Browsers section) — never listed as apps
