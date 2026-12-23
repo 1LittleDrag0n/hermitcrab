@@ -17,17 +17,49 @@ source "$SCRIPT_DIR/kde-lib.sh" || { echo "kde-lib.sh not found next to this scr
 # shellcheck source=hc-system.sh
 source "$SCRIPT_DIR/hc-system.sh" || { echo "hc-system.sh not found next to this script"; exit 1; }
 
+if [ "$(id -u)" = 0 ]; then
+    error "Don't run this as root: everything would land in root's home folder."
+    error "Run it as your normal user. It asks for your password when it needs it."
+    exit 1
+fi
+
 SRC="${1:-}"
 if [ -z "$SRC" ]; then
     echo "Usage: $0 <archive.tar.gz | archive.tar.gz.gpg | folder>"
     exit 1
 fi
 
+KP_PROBLEMS=$(mktemp)
+TMP=""
+PLASMA_WAS_RUNNING=no
+# Whatever happens (error, cancel, crash): never leave the desktop without its
+# panels, and never leave an unpacked private backup lying around.
+start_plasmashell() { :; }      # replaced below, once there is something to restart
+_restore_exit() {
+    [ "$PLASMA_WAS_RUNNING" = yes ] && start_plasmashell
+    [ -n "$TMP" ] && rm -rf "$TMP"
+    rm -f "$KP_PROBLEMS"
+    kp_end_log
+}
+trap _restore_exit EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
+
 CLEANUP=false
+[ -e "$SRC" ] || { error "Not found: $SRC"; exit 1; }
 if [[ "$SRC" == *.tar.gz || "$SRC" == *.tgz || "$SRC" == *.gpg ]]; then
     # Extract next to the archive: /tmp is RAM on most distros and too small
-    # for a full backup.
-    TMP="$(mktemp -d -p "$(dirname "$SRC")" .kde-restore-XXXXXX 2>/dev/null || mktemp -d)"
+    # for a full backup. A FAT/exFAT stick can't hold the files (no links, no
+    # permissions), so then it's unpacked on the home drive.
+    WORK="$(dirname "$SRC")"
+    if ! kp_keeps_files "$WORK"; then
+        WORK="$HOME/.local/state/hermitcrab"; mkdir -p "$WORK"
+    fi
+    if [ "$(kp_free "$WORK")" -lt $(( $(stat -c %s "$SRC") * 3 / 2 )) ]; then
+        error "Not enough room to unpack this backup: $(kp_gb "$(kp_free "$WORK")") free in $WORK."; exit 1
+    fi
+    TMP="$(mktemp -d -p "$WORK" .kde-restore-XXXXXX)" || { error "Can't write to $WORK"; exit 1; }
     chmod 700 "$TMP"
     if [[ "$SRC" == *.gpg ]]; then
         info "This backup is password protected — enter its password to unlock it."
@@ -36,11 +68,9 @@ if [[ "$SRC" == *.tar.gz || "$SRC" == *.tgz || "$SRC" == *.gpg ]]; then
     kp_extract_archive "$SRC" "$TMP"
     rc=$?
     if [ $rc -eq 2 ]; then
-        rm -rf "$TMP"
         error "Wrong password — nothing was changed."
         exit 2
     elif [ $rc -ne 0 ]; then
-        rm -rf "$TMP"
         error "Extraction failed — the file may be damaged. Nothing was changed."
         exit 1
     fi
@@ -53,7 +83,14 @@ fi
 [ -d "$IN" ] || { error "Not found: $IN"; exit 1; }
 
 LOG="$HOME/kde-restore-$(date +%Y%m%d_%H%M%S).log"
-exec > >(tee -a "$LOG") 2>&1
+kp_start_log "$LOG"
+
+if [ ! -f "$IN/MANIFEST" ]; then
+    error "This isn't a HermitCrab backup or theme pack (no MANIFEST inside). Nothing was changed."
+    exit 1
+fi
+# Every file that gets replaced is kept here first
+KP_UNDO="$HOME/HermitCrab-undo-$(date +%Y%m%d_%H%M%S)"
 
 TYPE="$(read_manifest_key "$IN" TYPE)"
 [ -z "$TYPE" ] && TYPE="unknown"
@@ -76,6 +113,28 @@ if [ -f "$IN/MANIFEST" ]; then
 fi
 
 # ── Plasma version compatibility check ────────────────────────────────────────
+if [ "$TYPE" = themepack ]; then
+    kp_drop_outside_links "$IN"
+elif $CLEANUP; then
+    want=$(read_manifest_key "$IN" LINKS)
+    have=$(find "$IN" -type l | wc -l)
+    [ "${want:-0}" -le "$have" ] || problem "$((want - have)) link(s) in the backup were not recreated by this system's tar"
+fi
+if [ "$(read_manifest_key "$IN" FORMAT)" = 2 ] && [ "$(read_manifest_key "$IN" COMPLETE)" != yes ]; then
+    warn "This backup was interrupted while it was being made. Some things may be missing."
+fi
+if [ -s "$IN/PROBLEMS.txt" ]; then
+    warn "When this backup was made, these could not be included:"
+    sed 's/^/      /' "$IN/PROBLEMS.txt"
+fi
+KP_OLD_HOME="$(read_manifest_key "$IN" HOMEDIR)"
+if [ -z "$KP_OLD_HOME" ]; then      # backups made before 0.2.1
+    KP_OLD_HOME="$(read_manifest_key "$IN" USER)"
+    case "$KP_OLD_HOME" in ""|*redacted*) KP_OLD_HOME="" ;; *) KP_OLD_HOME="/home/$KP_OLD_HOME" ;; esac
+fi
+[ -n "$KP_OLD_HOME" ] && [ "$KP_OLD_HOME" != "$HOME" ] && \
+    info "Your home folder was $KP_OLD_HOME on the old PC. Paths in settings files are updated."
+
 SRC_PLASMA="$(read_manifest_key "$IN" PLASMA)"
 CUR_PLASMA="$(plasmashell --version 2>/dev/null | awk '{print $2}')"
 if [ -n "$SRC_PLASMA" ] && [ -n "$CUR_PLASMA" ]; then
@@ -86,7 +145,7 @@ if [ -n "$SRC_PLASMA" ] && [ -n "$CUR_PLASMA" ]; then
         echo "    This system runs Plasma $CUR_PLASMA"
         echo "    Themes and widgets will very likely break."
         echo ""
-        ask "Continue anyway?" "n" || { info "Aborted."; exit 0; }
+        ask "Continue anyway?" "n" || { info "Stopped. Nothing was changed."; exit 3; }
     else
         success "Plasma version compatible ($CUR_PLASMA)"
     fi
@@ -112,11 +171,11 @@ if [ -f "$IN/TIER3-REPORT" ]; then
     info "What this pack CAN reliably give you: Plasma/global themes, colour"
     info "schemes, icons, cursors, fonts, SDDM login theme, KWin effects."
     echo ""
-    ask "Continue anyway?" "n" || { info "Aborted."; exit 0; }
+    ask "Restore the parts that work without it?" || { info "Stopped. Nothing was changed."; exit 3; }
 fi
 
 warn "This overwrites your current KDE appearance settings."
-ask "Continue?" || { info "Aborted."; exit 0; }
+ask "Continue?" || { info "Stopped. Nothing was changed."; exit 3; }
 
 # =============================================================================
 header "Step 1 · Packages"
@@ -132,14 +191,15 @@ install_list() {
     echo ""
     ask "Install these $kind packages?" || return
 
-    local helper="sudo pacman"
+    local helper="pacman"
+    [ "$kind" = "AUR" ] || helper="sudo pacman"
     if [ "$kind" = "AUR" ]; then
         helper=""
         command -v yay  &>/dev/null && helper="yay"
         command -v paru &>/dev/null && helper="paru"
         if [ -z "$helper" ]; then
-            warn "No AUR helper found. Install yay or paru, then run:"
-            warn "  yay -S --needed - < $file"
+            cp "$file" "$HOME/kde-restore-aur-packages.txt"
+            problem "AUR packages not installed ($total): there is no AUR helper. List: ~/kde-restore-aur-packages.txt"
             return
         fi
     fi
@@ -156,19 +216,36 @@ install_list() {
     # block everything else.
     warn "Batch install failed — retrying one package at a time"
     local failed=0 ok=0
-    while IFS= read -r pkg; do
+    while IFS= read -r pkg <&3; do
         [ -z "$pkg" ] && continue
-        if $helper -S --needed --noconfirm "$pkg" &>/dev/null; then
+        if $helper -S --needed --noconfirm "$pkg" </dev/null &>/dev/null; then
             ok=$((ok+1))
         else
-            warn "  could not install: $pkg"
+            problem "Package not installed: $pkg"
             echo "$pkg" >> "$HOME/kde-restore-failed-packages.txt"
             failed=$((failed+1))
         fi
-    done < "$file"
+    done 3< "$file"
     success "$ok installed, $failed failed"
     [ "$failed" -gt 0 ] && \
         warn "Failed list saved to ~/kde-restore-failed-packages.txt"
+}
+
+ensure_aur_helper() {
+    [ -s "$1" ] && [ "${SKIP_PACKAGES:-no}" != "yes" ] || return 0
+    command -v yay &>/dev/null || command -v paru &>/dev/null && return 0
+    warn "This needs AUR packages but no AUR helper is installed."
+    # CachyOS and some others ship paru in their repos
+    if pacman -Si paru &>/dev/null && ask "Install 'paru' now?"; then
+        sudo pacman -S --needed --noconfirm paru base-devel </dev/null && return 0
+    fi
+    if ask "Install 'yay' now? (builds from source, needs base-devel)"; then
+        sudo pacman -S --needed --noconfirm git base-devel </dev/null
+        local tmpdir; tmpdir=$(mktemp -d)
+        git clone https://aur.archlinux.org/yay-bin.git "$tmpdir/yay-bin" && \
+            ( cd "$tmpdir/yay-bin" && makepkg -si --noconfirm ) && success "yay installed"
+        rm -rf "$tmpdir"
+    fi
 }
 
 if [ "$TYPE" = "themepack" ]; then
@@ -180,7 +257,7 @@ if [ "$TYPE" = "themepack" ]; then
     warn "Installing into a partially-updated system breaks Plasma."
     if ask "Run a full system update now (sudo pacman -Syu)?"; then
         if ! sudo pacman -Syu --noconfirm; then
-            error "System update failed — skipping package installation."
+            problem "The system update failed, so no packages were installed"
             error "Fix the update first, then re-run this script."
             SKIP_PACKAGES=yes
         fi
@@ -191,19 +268,7 @@ if [ "$TYPE" = "themepack" ]; then
         SKIP_PACKAGES=yes
     fi
 
-    # An AUR helper is needed if the pack has AUR dependencies
-    if [ -s "$IN/dependencies/aur.txt" ] && \
-       ! command -v yay &>/dev/null && ! command -v paru &>/dev/null; then
-        warn "This pack needs AUR packages but no AUR helper is installed."
-        if ask "Install 'yay' now? (builds from source, needs base-devel)"; then
-            sudo pacman -S --needed --noconfirm git base-devel
-            tmpdir=$(mktemp -d)
-            git clone https://aur.archlinux.org/yay-bin.git "$tmpdir/yay-bin" && \
-                ( cd "$tmpdir/yay-bin" && makepkg -si --noconfirm ) && \
-                success "yay installed"
-            rm -rf "$tmpdir"
-        fi
-    fi
+    ensure_aur_helper "$IN/dependencies/aur.txt"
 
     if [ "${SKIP_PACKAGES:-no}" != "yes" ]; then
         install_list "$IN/dependencies/native.txt" "native"
@@ -218,22 +283,28 @@ if [ "$TYPE" = "themepack" ]; then
 elif [ -d "$IN/packages" ]; then
     warn "A full system update is required before installing packages."
     if ask "Run sudo pacman -Syu now?"; then
-        sudo pacman -Syu --noconfirm || { error "Update failed"; SKIP_PACKAGES=yes; }
+        sudo pacman -Syu --noconfirm </dev/null || { problem "The system update failed, so no packages were installed"; SKIP_PACKAGES=yes; }
     else
         SKIP_PACKAGES=yes
         warn "Skipping package installation (partial upgrades break Arch)."
     fi
     if [ "${SKIP_PACKAGES:-no}" != "yes" ]; then
+        ensure_aur_helper "$IN/packages/aur.txt"
         install_list "$IN/packages/native.txt" "native"
         install_list "$IN/packages/aur.txt"    "AUR"
     fi
-    if [ -s "$IN/packages/flatpak.txt" ] && command -v flatpak &>/dev/null; then
-        if ask "Install Flatpak apps?"; then
-            while read -r app; do
+    if [ -s "$IN/packages/flatpak.txt" ] && ask "Install Flatpak apps?"; then
+        if ! command -v flatpak &>/dev/null; then
+            problem "Flatpak apps not installed: flatpak itself is missing (sudo pacman -S flatpak)"
+        else
+            flatpak remotes --columns=name 2>/dev/null | grep -qx flathub || \
+                flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo </dev/null
+            while IFS= read -r app <&3; do
                 [ -z "$app" ] && continue
-                flatpak install -y --noninteractive "$app" 2>/dev/null || \
-                    warn "Flatpak failed: $app"
-            done < "$IN/packages/flatpak.txt"
+                flatpak info "$app" &>/dev/null && continue
+                flatpak install -y --noninteractive flathub "$app" </dev/null &>/dev/null || \
+                    problem "Flatpak app not installed: $app"
+            done 3< "$IN/packages/flatpak.txt"
         fi
     fi
 fi
@@ -248,7 +319,6 @@ CFG_SRC="$IN/config"; [ -d "$IN/kde-config/config" ] && CFG_SRC="$IN/kde-config/
 # while plasmashell is running means the change is silently discarded on
 # logout — this is why panels and widgets "disappear" after a restore.
 # So: stop plasmashell first, write the configs, then start it again.
-PLASMA_WAS_RUNNING=no
 stop_plasmashell() {
     if pgrep -x plasmashell &>/dev/null; then
         PLASMA_WAS_RUNNING=yes
@@ -263,6 +333,7 @@ start_plasmashell() {
     if [ "$PLASMA_WAS_RUNNING" = "yes" ]; then
         info "Restarting plasmashell..."
         (setsid plasmashell --replace &>/dev/null &) 
+        PLASMA_WAS_RUNNING=no
         sleep 4
         success "plasmashell restarted"
     fi
@@ -287,6 +358,13 @@ if [ -d "$CFG_SRC" ] && ask "Restore Plasma appearance config (panels, widgets)?
     [ -d "$IN/config/Kvantum"     ] && safe_restore_dir "$IN/config/Kvantum"     "$HOME/.config/Kvantum"
     [ -d "$IN/config/konsole"     ] && safe_restore_dir "$IN/config/konsole"     "$HOME/.local/share/konsole"
     [ -d "$IN/kde-config/konsole" ] && safe_restore_dir "$IN/kde-config/konsole" "$HOME/.local/share/konsole"
+    safe_restore_dir "$IN/kde-config/kxmlgui5"   "$HOME/.local/share/kxmlgui5"
+    safe_restore_dir "$IN/kde-config/kservices5" "$HOME/.local/share/kservices5"
+    if [ -d "$IN/kde-config/kwalletd" ]; then
+        # the wallet service would write its old copy back on exit
+        kquitapp6 kwalletd6 &>/dev/null; kquitapp6 ksecretd &>/dev/null
+        safe_restore_dir "$IN/kde-config/kwalletd" "$HOME/.local/share/kwalletd"
+    fi
 fi
 
 # =============================================================================
@@ -300,14 +378,15 @@ if [ -d "$IN/themes" ] && ask "Restore themes?"; then
     safe_restore_dir "$T/aurorae"       "$HOME/.local/share/aurorae"
     safe_restore_dir "$T/kwin"          "$HOME/.local/share/kwin"
     safe_restore_dir "$T/kstyle"        "$HOME/.local/share/kstyle"
-    [ -d "$T/Kvantum"       ] && safe_restore_dir "$T/Kvantum"       "$HOME/.local/share/Kvantum"
+    # full backup: Kvantum = settings. Theme pack: Kvantum = the themes.
+    if [ "$TYPE" = migrate ]; then safe_restore_dir "$T/Kvantum" "$HOME/.config/Kvantum"
+    else safe_restore_dir "$T/Kvantum" "$HOME/.local/share/Kvantum"; fi
     [ -d "$T/Kvantum-local" ] && safe_restore_dir "$T/Kvantum-local" "$HOME/.local/share/Kvantum"
 
-    if [ -d "$T/system-unowned" ]; then
+    if [ -n "$(ls -A "$T/system-unowned" 2>/dev/null)" ]; then
         info "Installing system-wide themes (needs sudo)..."
-        sudo cp -a "$T/system-unowned/." /usr/share/ 2>/dev/null && \
-            success "System themes installed" || \
-            warn "Could not install system themes"
+        if sudo_install_tree "$T/system-unowned" /usr/share; then success "System themes installed"
+        else problem "System-wide themes could not be installed"; fi
     fi
 fi
 
@@ -320,10 +399,9 @@ if [ -d "$IN/icons" ] && ask "Restore icons and cursors?"; then
     [ -d "$I/local-share-icons" ] && safe_restore_dir "$I/local-share-icons" "$HOME/.local/share/icons"
     [ -d "$I/dot-icons"         ] && safe_restore_dir "$I/dot-icons"         "$HOME/.icons"
 
-    if [ -d "$I/system-unowned" ]; then
-        sudo mkdir -p /usr/share/icons
-        sudo cp -a "$I/system-unowned/." /usr/share/icons/ 2>/dev/null && \
-            success "System icon/cursor themes installed"
+    if [ -n "$(ls -A "$I/system-unowned" 2>/dev/null)" ]; then
+        if sudo_install_tree "$I/system-unowned" /usr/share/icons; then success "System icon/cursor themes installed"
+        else problem "System-wide icon/cursor themes could not be installed"; fi
     fi
 
     [ -e "$I/x11-default" ] && safe_restore "$I/x11-default" "$HOME/.icons/default"
@@ -336,7 +414,8 @@ if [ -d "$IN/icons" ] && ask "Restore icons and cursors?"; then
 
     if [ -n "$CURSOR" ]; then
         mkdir -p "$HOME/.icons/default"
-        printf '[Icon Theme]\nInherits=%s\n' "$CURSOR" > "$HOME/.icons/default/index.theme"
+        grep -qs "^Inherits=$CURSOR\$" "$HOME/.icons/default/index.theme" || \
+            printf '[Icon Theme]\nInherits=%s\n' "$CURSOR" > "$HOME/.icons/default/index.theme"
         success "Cursor set to: $CURSOR"
     fi
 fi
@@ -363,11 +442,12 @@ if [ -d "$IN/sddm" ] && ask "Restore SDDM login theme? (sudo)"; then
     THEME_NAME=""
     [ -f "$IN/ACTIVE-THEME" ] && \
         THEME_NAME=$(grep -m1 '^sddmTheme=' "$IN/ACTIVE-THEME" | cut -d= -f2-)
+    [ -z "$THEME_NAME" ] && [ -f "$S/active-theme" ] && THEME_NAME=$(head -1 "$S/active-theme")
 
     # ── 1. Install the theme files ───────────────────────────────────────────
     if [ -d "$S/themes" ] && [ -n "$(ls -A "$S/themes" 2>/dev/null)" ]; then
-        sudo mkdir -p /usr/share/sddm/themes
-        sudo cp -a "$S/themes/." /usr/share/sddm/themes/ && success "Theme files installed"
+        if sudo_install_tree "$S/themes" /usr/share/sddm/themes; then success "Theme files installed"
+        else problem "The login theme files could not be installed"; fi
     fi
 
     if [ -z "$THEME_NAME" ] || [ ! -d "/usr/share/sddm/themes/$THEME_NAME" ]; then
@@ -464,8 +544,14 @@ if [ -d "$IN/sddm" ] && ask "Restore SDDM login theme? (sudo)"; then
     sudo mkdir -p /etc/sddm.conf.d
     printf '[Theme]\nCurrent=%s\n' "$THEME_NAME" | \
         sudo tee /etc/sddm.conf.d/10-theme.conf >/dev/null
-    [ -d "$S/sddm.conf.d" ] && \
-        sudo cp -a "$S/sddm.conf.d/." /etc/sddm.conf.d/ 2>/dev/null
+    if [ -n "$(ls -A "$S/sddm.conf.d" 2>/dev/null)" ]; then
+        # without the old PC's automatic login: that user may not exist here
+        CONFTMP=$(mktemp -d); cp -r "$S/sddm.conf.d/." "$CONFTMP/"
+        find "$CONFTMP" -type f -exec sed -i '/^\[Autologin\]/,/^\[/{/^\[Autologin\]/d;/^\[/!d}' {} +
+        rm -f "$CONFTMP/10-theme.conf"
+        sudo_install_tree "$CONFTMP" /etc/sddm.conf.d || problem "Login screen settings could not be installed"
+        rm -rf "$CONFTMP"
+    fi
 
     # ── 5. Actually render it before trusting it ─────────────────────────────
     # The greeter prints "Fallback to embedded theme" when it cannot load the
@@ -504,8 +590,10 @@ if [ -d "$IN/sddm" ] && ask "Restore SDDM login theme? (sudo)"; then
     # ── 6. Only switch the login manager if the theme is proven good ─────────
     if [ "$THEME_OK" = "no" ]; then
         error "Reverting to the Breeze login theme so you can still log in."
-        printf '[Theme]\nCurrent=breeze\n' | \
-            sudo tee /etc/sddm.conf.d/10-theme.conf >/dev/null
+        for f in /etc/sddm.conf /etc/sddm.conf.d/*.conf; do
+            [ -f "$f" ] && sudo sed -i 's/^Current=.*/Current=breeze/' "$f"
+        done
+        problem "The login theme '$THEME_NAME' doesn't load here, so the standard one is used"
         warn "Full test output: ~/kde-restore-sddm-test.log"
         warn "Login manager left as '$CURRENT_DM' — nothing was switched."
     elif [ "$THEME_OK" != "yes" ]; then
@@ -553,8 +641,7 @@ if [ -d "$IN/widgets" ] && ask "Restore widgets and KWin effects?"; then
         mkdir -p "$HOME/.local/share/plasma/plasmoids"
         for d in "$W/files"/*/; do
             [ -d "$d" ] || continue
-            cp -a "$d" "$HOME/.local/share/plasma/plasmoids/$(basename "$d")" && \
-                success "Widget: $(basename "$d")"
+            safe_restore_dir "$d" "$HOME/.local/share/plasma/plasmoids/$(basename "$d")"
         done
     fi
     safe_restore_dir "$W/kwin-scripts" "$HOME/.local/share/kwin/scripts"
@@ -588,9 +675,8 @@ if [ -d "$IN/extras" ] && ask "Restore extra customization (rice tooling, script
 
     if [ -d "$EX/bin" ] && [ -n "$(ls -A "$EX/bin" 2>/dev/null)" ]; then
         mkdir -p "$HOME/.local/bin"
-        cp -a "$EX/bin/." "$HOME/.local/bin/" && \
-            chmod +x "$HOME"/.local/bin/* 2>/dev/null
-        success "User scripts restored to ~/.local/bin"
+        safe_restore_dir "$EX/bin" "$HOME/.local/bin"
+        chmod +x "$HOME"/.local/bin/* 2>/dev/null
         case ":$PATH:" in
             *":$HOME/.local/bin:"*) ;;
             *) warn "~/.local/bin is not in your PATH — some scripts won't run" ;;
@@ -599,7 +685,7 @@ if [ -d "$IN/extras" ] && ask "Restore extra customization (rice tooling, script
 
     if [ -d "$EX/systemd-user" ] && [ -n "$(ls -A "$EX/systemd-user" 2>/dev/null)" ]; then
         mkdir -p "$HOME/.config/systemd/user"
-        cp -a "$EX/systemd-user/." "$HOME/.config/systemd/user/"
+        safe_restore_dir "$EX/systemd-user" "$HOME/.config/systemd/user"
         systemctl --user daemon-reload 2>/dev/null
         success "Theming services installed"
         for unit in "$EX/systemd-user"/*.service; do
@@ -635,7 +721,7 @@ if [ -f "$IN/EXTERNAL-SETUPS.txt" ]; then
     info "Config files for these ARE in extras/ and were restored above —"
     info "install the software itself, then everything should line up."
     echo ""
-    ask "Understood, continue?" || { info "Stopped."; exit 0; }
+    ask "Understood, continue?" || { info "Stopped."; exit 3; }
 else
     success "No externally-installed components in this pack"
 fi
@@ -647,7 +733,8 @@ if [ -d "$IN/gtk" ] && ask "Restore GTK theme settings?"; then
     safe_restore     "$IN/gtk/gtk-3.0"   "$HOME/.config/gtk-3.0"
     safe_restore     "$IN/gtk/gtk-4.0"   "$HOME/.config/gtk-4.0"
     safe_restore     "$IN/gtk/gtkrc-2.0" "$HOME/.gtkrc-2.0"
-    safe_restore_dir "$IN/gtk/themes"    "$HOME/.local/share/themes"
+    safe_restore_dir "$IN/gtk/themes"     "$HOME/.local/share/themes"
+    safe_restore_dir "$IN/gtk/dot-themes" "$HOME/.themes"
 fi
 
 # =============================================================================
@@ -672,61 +759,6 @@ if [ -d "$IN/wallpapers" ] && ask "Restore wallpapers?"; then
 fi
 
 # =============================================================================
-header "Step 9b · Rice tooling & extra paths"
-# =============================================================================
-if [ -d "$IN/extras" ]; then
-    HAS_EXTRAS=0
-    for sub in config local-share bin systemd-user manual; do
-        [ -d "$IN/extras/$sub" ] && [ -n "$(ls -A "$IN/extras/$sub" 2>/dev/null)" ] && HAS_EXTRAS=1
-    done
-
-    if [ "$HAS_EXTRAS" = "1" ]; then
-        echo ""
-        info "This pack includes extra tooling:"
-        for sub in config local-share bin; do
-            [ -d "$IN/extras/$sub" ] || continue
-            ls -1 "$IN/extras/$sub" 2>/dev/null | sed "s|^|    $sub/|"
-        done
-        echo ""
-        if ask "Restore these?"; then
-            for d in "$IN/extras/config"/*; do
-                [ -e "$d" ] || continue
-                safe_restore "$d" "$HOME/.config/$(basename "$d")"
-            done
-            for d in "$IN/extras/local-share"/*; do
-                [ -e "$d" ] || continue
-                safe_restore "$d" "$HOME/.local/share/$(basename "$d")"
-            done
-            if [ -d "$IN/extras/bin" ] && [ -n "$(ls -A "$IN/extras/bin" 2>/dev/null)" ]; then
-                mkdir -p "$HOME/.local/bin"
-                cp -a "$IN/extras/bin/." "$HOME/.local/bin/" && \
-                    chmod +x "$HOME/.local/bin"/* 2>/dev/null
-                success "Scripts restored to ~/.local/bin"
-                case ":$PATH:" in
-                    *":$HOME/.local/bin:"*) ;;
-                    *) warn "~/.local/bin is not on your PATH — add it in your shell config" ;;
-                esac
-            fi
-            if [ -d "$IN/extras/systemd-user" ]; then
-                mkdir -p "$HOME/.config/systemd/user"
-                cp -a "$IN/extras/systemd-user/." "$HOME/.config/systemd/user/" 2>/dev/null
-                systemctl --user daemon-reload 2>/dev/null
-                info "User services copied — enable them with:"
-                ls -1 "$IN/extras/systemd-user" 2>/dev/null | \
-                    sed 's|^|    systemctl --user enable --now |'
-            fi
-            if [ -d "$IN/extras/manual" ]; then
-                warn "Manually-included paths need placing by hand:"
-                [ -f "$IN/extras/manual/ORIGINAL-PATHS.txt" ] && \
-                    sed 's|^|    |' "$IN/extras/manual/ORIGINAL-PATHS.txt"
-                info "They are in: $IN/extras/manual/"
-            fi
-            success "Extras restored"
-        fi
-    fi
-fi
-
-# =============================================================================
 header "Step 10 · Spicetify"
 # =============================================================================
 if [ -d "$IN/spicetify" ] && ask "Restore Spicetify theme?"; then
@@ -743,11 +775,10 @@ if [ "$TYPE" = "migrate" ]; then
 
     header "Step 11 · App configs & dotfiles"
     if [ -d "$IN/apps" ] && ask "Restore app configs and shell dotfiles?"; then
+        shopt -s dotglob nullglob
         for d in "$IN/apps/config"/*; do
-            [ -e "$d" ] || continue
             safe_restore "$d" "$HOME/.config/$(basename "$d")"
         done
-        shopt -s dotglob nullglob
         for f in "$IN/apps/home"/*; do
             [ -f "$f" ] || continue
             safe_restore "$f" "$HOME/$(basename "$f")"
@@ -760,8 +791,7 @@ if [ "$TYPE" = "migrate" ]; then
 
     # App data chosen in HermitCrab (settings, data — caches only if ticked)
     if [ -d "$IN/apps/extra/home" ] && ask "Restore app data (settings of your installed apps)?"; then
-        cp -a "$IN/apps/extra/home/." "$HOME/" && success "App data restored" || \
-            warn "Some app data could not be restored"
+        safe_restore_dir "$IN/apps/extra/home" "$HOME"
     fi
 
     # After the app data, so Shelly's restored settings can be brought in line
@@ -772,52 +802,64 @@ if [ "$TYPE" = "migrate" ]; then
     header "Step 12 · Browsers"
     if [ -d "$IN/browsers" ] && ask "Restore browser profiles?"; then
         B="$IN/browsers"
-        if [ -d "$B/brave" ]; then
-            D="$HOME/.config/BraveSoftware/Brave-Browser"; mkdir -p "$D"
-            [ -f "$B/brave/Local State" ] && safe_restore "$B/brave/Local State" "$D/Local State"
-            for p in "$B/brave"/*/; do
-                [ -d "$p" ] && safe_restore_dir "$p" "$D/$(basename "$p")"
-            done
+        KP_KEEP_PATHS=yes       # browsers sign their settings; edited ones are thrown away
+        browser_open() {
+            pgrep -u "$(id -u)" -x "$1" &>/dev/null || return 1
+            problem "$1 is open, so its profile was not restored. Close it and restore again with only Browsers ticked."
+        }
+        if [ -d "$B/brave" ] && ! browser_open brave; then
+            D="$HOME/.config/BraveSoftware/Brave-Browser"
+            for p in "$B/brave"/*; do safe_restore "$p" "$D/$(basename "$p")"; done
         fi
-        for pair in "zen:$HOME/.zen" "firefox:$HOME/.mozilla/firefox"; do
-            n="${pair%%:*}"; dest="${pair#*:}"
-            [ -d "$B/$n" ] || continue
-            mkdir -p "$dest"
-            [ -f "$B/$n/profiles.ini" ] && safe_restore "$B/$n/profiles.ini" "$dest/profiles.ini"
-            [ -f "$B/$n/installs.ini" ] && safe_restore "$B/$n/installs.ini" "$dest/installs.ini"
-            for p in "$B/$n"/*/; do
-                [ -d "$p" ] && safe_restore_dir "$p" "$dest/$(basename "$p")"
-            done
-        done
+        while IFS=: read -r n dest <&3; do
+            # without a profile folder, profiles.ini would point at nothing
+            [ -n "$(find "$B/$n" -mindepth 1 -maxdepth 2 -type d -print -quit 2>/dev/null)" ] || continue
+            browser_open "${n%-config}" && continue
+            safe_restore_dir "$B/$n" "$dest"
+        done 3< <(kp_browser_dirs)
+        KP_KEEP_PATHS=no
         warn "Saved passwords were not backed up — sign in again"
     fi
 
     header "Step 13 · Network & power"
     if [ -d "$IN/network/nm-connections" ] && ask "Restore WiFi/VPN connections? (sudo)"; then
-        sudo cp -a "$IN/network/nm-connections/." /etc/NetworkManager/system-connections/
-        sudo chown -R root:root /etc/NetworkManager/system-connections/
-        sudo chmod 600 /etc/NetworkManager/system-connections/* 2>/dev/null
-        sudo systemctl restart NetworkManager 2>/dev/null
-        success "Network connections restored"
+        # 600 and owned by root, or NetworkManager ignores them
+        NMOK=yes
+        for f in "$IN/network/nm-connections"/*; do
+            [ -f "$f" ] || continue
+            sudo install -o root -g root -m 600 "$f" "/etc/NetworkManager/system-connections/$(basename "$f")" || NMOK=no
+        done
+        if [ "$NMOK" = yes ]; then
+            sudo nmcli connection reload 2>/dev/null || sudo systemctl restart NetworkManager 2>/dev/null
+            success "Network connections restored"
+        else
+            problem "WiFi and VPN connections could not be restored"
+        fi
     fi
-    if [ -f "$IN/network/tlp.conf" ] && ask "Restore power config?"; then
-        sudo cp "$IN/network/tlp.conf" /etc/tlp.conf 2>/dev/null
-        [ -f "$IN/network/auto-cpufreq.conf" ] && \
-            sudo cp "$IN/network/auto-cpufreq.conf" /etc/auto-cpufreq.conf 2>/dev/null
-        success "Power config restored"
+    if { [ -f "$IN/network/tlp.conf" ] || [ -f "$IN/network/auto-cpufreq.conf" ]; } && ask "Restore power config?"; then
+        for f in tlp.conf auto-cpufreq.conf; do
+            [ -f "$IN/network/$f" ] || continue
+            if sudo install -m 644 "$IN/network/$f" "/etc/$f"; then success "Power config: $f"
+            else problem "/etc/$f could not be restored"; fi
+        done
     fi
 
     header "Step 14 · SSH & GPG"
     if [ -d "$IN/keys" ]; then
         if [ -d "$IN/keys/ssh" ] && ask "Restore SSH keys? (trusted machine only)" "n"; then
-            cp -a "$IN/keys/ssh" "$HOME/.ssh"
+            safe_restore_dir "$IN/keys/ssh" "$HOME/.ssh"
             chmod 700 "$HOME/.ssh"
             find "$HOME/.ssh" -type f -exec chmod 600 {} \; 2>/dev/null
             success "SSH keys restored"
         fi
-        if ask "Import GPG keys? (trusted machine only)" "n"; then
-            [ -f "$IN/keys/gpg-public.asc"  ] && gpg --import "$IN/keys/gpg-public.asc"  2>/dev/null
-            [ -f "$IN/keys/gpg-private.asc" ] && gpg --import "$IN/keys/gpg-private.asc" 2>/dev/null
+        if { [ -s "$IN/keys/gpg-public.asc" ] || [ -s "$IN/keys/gpg-private.asc" ]; } && \
+           ask "Import GPG keys? (trusted machine only)" "n"; then
+            for f in gpg-public.asc gpg-private.asc; do
+                [ -s "$IN/keys/$f" ] || continue
+                gpg --batch --import "$IN/keys/$f" 2>/dev/null || problem "GPG: $f could not be imported"
+            done
+            safe_restore_dir "$IN/keys/gnupg-conf" "$HOME/.gnupg"
+            chmod 700 "$HOME/.gnupg"
             [ -f "$IN/keys/gpg-ownertrust.txt" ] && \
                 gpg --import-ownertrust "$IN/keys/gpg-ownertrust.txt" 2>/dev/null
             success "GPG keys imported"
@@ -828,9 +870,15 @@ if [ "$TYPE" = "migrate" ]; then
     if [ -d "$IN/misc" ] && ask "Restore systemd user units and crontab?"; then
         safe_restore_dir "$IN/misc/systemd-user"  "$HOME/.config/systemd"
         safe_restore     "$IN/misc/environment.d" "$HOME/.config/environment.d"
+        safe_restore     "$IN/misc/user-dirs.dirs" "$HOME/.config/user-dirs.dirs"
         systemctl --user daemon-reload 2>/dev/null
-        [ -s "$IN/misc/crontab.txt" ] && crontab "$IN/misc/crontab.txt" && \
-            success "Crontab restored"
+        if [ -s "$IN/misc/crontab.txt" ]; then
+            if ! command -v crontab &>/dev/null; then
+                cp "$IN/misc/crontab.txt" "$HOME/kde-restore-crontab.txt"
+                problem "Scheduled jobs not restored: no cron here. Saved as ~/kde-restore-crontab.txt"
+            elif crontab "$IN/misc/crontab.txt"; then success "Crontab restored"
+            else problem "Scheduled jobs could not be restored"; fi
+        fi
     fi
 fi
 
@@ -983,12 +1031,21 @@ fc-cache -f &>/dev/null
 # System tweaks are only ever SHOWN. Keep the report before the pack goes away.
 [ "$TYPE" = "migrate" ] && hc_keep_tweaks "$IN/system-tweaks"
 
-$CLEANUP && rm -rf "$TMP"
+$CLEANUP && rm -rf "$TMP" && TMP=""
+rmdir "$KP_UNDO/home" "$KP_UNDO" 2>/dev/null
 
+NPROB=$(kp_problem_count)
 echo ""
+if [ "$NPROB" -gt 0 ]; then
+echo -e "${BOLD}${YELLOW}╔════════════════════════════════════════╗${NC}"
+echo -e "${BOLD}${YELLOW}║   RESTORED, BUT NOT EVERYTHING WORKED  ║${NC}"
+echo -e "${BOLD}${YELLOW}╚════════════════════════════════════════╝${NC}"
+kp_print_problems
+else
 echo -e "${BOLD}${GREEN}╔════════════════════════════════════════╗${NC}"
 echo -e "${BOLD}${GREEN}║          RESTORE COMPLETE              ║${NC}"
 echo -e "${BOLD}${GREEN}╚════════════════════════════════════════╝${NC}"
+fi
 echo ""
 echo -e "  ${BOLD}Now do this:${NC}"
 echo    "   1.  Log out and back in (a reboot is safest)"
@@ -999,7 +1056,13 @@ if [ "$TYPE" = "themepack" ]; then
 echo    "   5.  Spicetify users: spicetify backup apply"
 fi
 echo ""
+if [ -d "$KP_UNDO" ]; then
+    echo -e "  Files that were replaced are kept in : ${CYAN}$KP_UNDO${NC}"
+    echo    "  To put them back:  cp -a \"$KP_UNDO/home/.\" ~/"
+fi
 echo -e "  Log: ${CYAN}$LOG${NC}"
 echo ""
 
 hc_print_tweaks
+[ "$NPROB" -eq 0 ] || exit 10
+exit 0

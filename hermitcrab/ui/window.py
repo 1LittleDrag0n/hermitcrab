@@ -695,6 +695,8 @@ class MainWindow(QMainWindow):
         if not any(checked.values()):
             QMessageBox.warning(self, APP_NAME, "Nothing is ticked.")
             return
+        if not self._ready_to_start(checked):
+            return
         if r.mode == "restore":
             if r.info.get("version_mismatch") and not self.opt_mismatch.isChecked():
                 QMessageBox.warning(self, APP_NAME,
@@ -787,6 +789,8 @@ class MainWindow(QMainWindow):
         self.out_dir = ""
         self.archive_path = ""
         self.tweaks_dir = ""
+        self.problems: list[str] = []
+        self.cancelled = False
         self._buf = ""
         self.run_title.setText(f"{j.title} in progress…")
         self.run_step.setText(" · ".join(j.summary))
@@ -844,7 +848,12 @@ class MainWindow(QMainWindow):
         if tm:
             self.tweaks_dir = tm.group(1).strip()
         colour = None
-        if s.startswith("[OK]"):
+        if s.startswith("[PROBLEM]"):
+            colour = "#c0392b"
+            p = s.removeprefix("[PROBLEM]").strip()
+            if p not in self.problems:
+                self.problems.append(p)
+        elif s.startswith("[OK]"):
             colour = "#2e8b57"
         elif s.startswith("[WARN]"):
             colour = "#c08a00"
@@ -873,6 +882,7 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self, APP_NAME, "Stop now? A half-finished restore can leave "
                                 "your desktop in a mixed state.") != QMessageBox.Yes:
             return
+        self.cancelled = True
         pid = self.proc.processId()
         try:
             os.killpg(pid, signal.SIGTERM)
@@ -882,10 +892,13 @@ class MainWindow(QMainWindow):
                           and self.proc.kill())
 
     def _finished(self, code: int, status) -> None:
+        self._read_output()          # whatever arrived together with the exit
         if self._buf:
             self._handle_line(ANSI_RE.sub("", self._buf))
             self._buf = ""
-        ok = code == 0 and status == QProcess.NormalExit
+        # 0 = everything worked, 10 = finished but something is missing
+        ok = code in (0, 10) and status == QProcess.NormalExit
+        partial = ok and (code == 10 or bool(self.problems))
         j = self.current_job
         self.run_bar.setValue(self._headers_total)
         text = self.log.toPlainText()
@@ -906,19 +919,35 @@ class MainWindow(QMainWindow):
                     msg = ("Backup finished and <b>locked with your password</b>. "
                            "If you forget it, the backup can't be opened.")
                 if "Backup folder deleted" in text:
-                    msg += "<br>The archive was checked first, then the folder was deleted — "
-                    msg += "the backup is now one single file."
+                    msg += "<br>The folder was deleted, the backup is one single file."
+                if "Archive verified" in text:
+                    msg += ("<br>The archive was read back and every file in it matches. Your own files "
+                            "(Documents, Downloads…) are not in it.")
             if self.tweaks_dir:
                 msg += ("<br>Your old PC had some system tweaks too. <b>None were applied.</b> "
                         "They are listed so you can add the ones you need by hand.")
             deps = self._theme_deps()
             if deps:
                 msg += f"<br><br>Your friends will need {deps}."
-            self.run_banner.show_kind("ok", msg)
+            if partial:
+                what = "is missing from it" if j.title != "Restore" else "didn't work"
+                msg = (f"<b>Finished, but something {what}:</b>{self._problem_list()}"
+                       f"The rest is fine. {msg}")
+            self.run_banner.show_kind("warn" if partial else "ok", msg)
+        elif self.cancelled:
+            self.run_banner.show_kind("warn", {
+                "Restore": "<b>You stopped the restore.</b> Part of it is already in place. Files that "
+                           "were replaced are kept in the HermitCrab-undo folder in your home."}.get(
+                j.title, "<b>You stopped it.</b> No archive was made."))
+        elif code == 3:
+            self.run_banner.show_kind("warn", "<b>Stopped before anything was changed.</b> "
+                                      "The end of the log says why.")
         else:
-            self.run_banner.show_kind("error", f"<b>{j.title} stopped with an error</b> "
-                                      f"(exit code {code}). The log below shows where.")
-        self.run_title.setText(f"{j.title} {'done' if ok else 'stopped'}")
+            self.run_banner.show_kind("error", f"<b>{j.title} failed</b> (exit code {code}). "
+                                      + ("There is no usable archive." if j.title != "Restore" else
+                                         "") + (self._problem_list() or " The log below shows where."))
+        self.run_title.setText(f"{j.title} " + ("finished with problems" if partial else
+                                                "done" if ok else "stopped"))
         for b, vis in [(self.btn_cancel, False), (self.btn_open, j.title != "Restore"),
                        (self.btn_old_tweaks, bool(self.tweaks_dir)),
                        (self.btn_savelog, True), (self.btn_home, True)]:
@@ -927,6 +956,45 @@ class MainWindow(QMainWindow):
         self.proc = None
         if ok and self.tweaks_dir:
             QTimer.singleShot(0, self._show_restored_tweaks)
+
+    def _problem_list(self) -> str:
+        if not self.problems:
+            return ""
+        more = len(self.problems) - 8
+        return ("<ul>" + "".join(f"<li>{html.escape(p)}</li>" for p in self.problems[:8])
+                + (f"<li>and {more} more, see the log</li>" if more > 0 else "") + "</ul>")
+
+    def _ready_to_start(self, checked: dict[str, bool]) -> bool:
+        """Things that are better known before a long run than after it."""
+        r = self.result
+        ticked = [l for root in r.roots for l in root.leaves() if checked.get(l.id, l.default)]
+        if any(l.private and ("brave" in p.lower() or ".zen" in p or "firefox" in p or "librewolf" in p)
+               for l in ticked for p in l.paths):
+            names = hcsystem.open_browsers()
+            if names:
+                who = " and ".join(names)
+                text = (f"{who} is open. Close it first, or its profile won't be restored."
+                        if r.mode == "restore" else
+                        f"{who} is open. Its files change while they are copied. "
+                        "Close it for a clean copy.")
+                if QMessageBox.question(self, APP_NAME, text + "\n\nContinue anyway?",
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return False
+        need = sum(l.size for l in ticked)
+        dest = str(Path.home()) if r.mode == "restore" else (self.path_edit.text() or str(Path.home()))
+        free = sysinfo.free_bytes(dest)
+        if free and need > free:
+            QMessageBox.critical(self, APP_NAME, f"Not enough room: this needs {human_size(need)} and "
+                                 f"only {human_size(free)} is free.\n\nUntick something or pick "
+                                 "another drive.")
+            return False
+        if free and r.mode != "restore" and need * 2 > free:
+            if QMessageBox.question(self, APP_NAME, "It could get tight: the folder and the archive "
+                                    f"together can need up to {human_size(need * 2)}, and "
+                                    f"{human_size(free)} is free. If it runs out you'll be told, and no "
+                                    "broken archive is left behind.\n\nTry it?") != QMessageBox.Yes:
+                return False
+        return True
 
     def _run_cleanup(self, j: job.Job | None) -> None:
         for p in (j.cleanup if j else []):

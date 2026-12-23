@@ -13,6 +13,17 @@ from pathlib import Path
 
 from .sysinfo import system_env
 
+BROWSER_PROCS = {"brave": "Brave", "firefox": "Firefox", "zen": "Zen", "zen-bin": "Zen",
+                 "librewolf": "LibreWolf"}
+
+
+def open_browsers() -> list[str]:
+    """Browsers that are running right now (their files change while copying)."""
+    from . import sysinfo
+    names = set(sysinfo.run(["ps", "-u", str(os.getuid()), "-o", "comm="]).split())
+    return sorted({label for proc, label in BROWSER_PROCS.items() if proc in names})
+
+
 LABELS = {
     "@boot": "Boot loader settings",
     "@cmdline": "Kernel options in use",

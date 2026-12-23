@@ -80,6 +80,7 @@ BROWSER_PACKAGES = {
 }
 BROWSER_DIRS = {
     "~/.config/BraveSoftware", "~/.mozilla", "~/.zen", "~/.librewolf",
+    "~/.config/zen", "~/.config/mozilla", "~/.config/librewolf",
     "~/.cache/BraveSoftware", "~/.cache/mozilla", "~/.cache/zen",
 }
 

@@ -36,6 +36,11 @@ jobs:
       - name: Validate desktop file
         run: desktop-file-validate packaging/hermitcrab.desktop
 
+      - name: Backup and restore tests (no release if one fails)
+        run: |
+          sudo apt-get install -y -qq rsync gnupg
+          bash tests/run.sh
+
       - name: Build AppImage
         run: bash packaging/build-appimage.sh
 

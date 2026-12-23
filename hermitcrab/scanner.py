@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import urllib.parse
 from pathlib import Path
 from typing import Callable
 
@@ -90,8 +91,13 @@ REDOWNLOADABLE_DOTDIRS = {".cargo", ".rustup", ".npm", ".gradle", ".m2", ".wine"
                           ".dotnet", ".nuget", ".vscode-server", ".lmstudio"}
 # Hidden home folders handled by other sections — never listed in "Other"
 HANDLED_DOTDIRS = {".config", ".local", ".cache", ".ssh", ".gnupg", ".mozilla",
-                   ".zen", ".icons", ".themes", ".fonts", ".var", ".pki",
-                   ".snapshots", ".Trash", ".dbus", ".gtkrc-2.0"} | set(DOTFILES)
+                   ".zen", ".icons", ".themes", ".fonts", ".var",
+                   ".snapshots", ".Trash", ".dbus", ".gtkrc-2.0", ".librewolf",
+                   ".Xauthority", ".ICEauthority"} | set(DOTFILES)
+# Menu entries that programs write again by themselves
+GENERATED_LAUNCHER = re.compile(
+    r"^Exec=.*(steam://|wine|flatpak run|--app-id=|\.appimage)|^X-(CachyOS-PI|AppImage|Flatpak)"
+    r"|^X-KDE-AutostartCondition", re.I | re.M)
 BIG = 10 * 1024 ** 3      # >10 GB folders start unticked
 MEDIUM = 500 * 1024 ** 2  # >500 MB re-downloadable folders start unticked
 
@@ -211,6 +217,8 @@ class Scanner:
                 roots.append(root)
 
         self._detect_tier3()
+        if self.mode == "migrate":
+            self._name_personal_folders()
         self.progress("Measuring sizes…", 70)
         self._fill_sizes(roots)
         self.progress("Done", 100)
@@ -230,8 +238,12 @@ class Scanner:
             self._path_item(root, HOME / ".local/share/konsole", FRIENDLY["konsole"])
             return
         for d in PLASMA_CONFIG_DIRS:
+            # The identity of this PC: two devices with the same one can't pair.
+            own_id = d == "kdeconnect"
             self._path_item(root, cfg / d, FRIENDLY.get(d, d), private=d in PRIVATE_NAMES,
-                            note=d if d in FRIENDLY else "")
+                            default=not own_id,
+                            note="a new PC makes its own; tick only to replace this PC" if own_id
+                            else d if d in FRIENDLY else "")
         for d in PLASMA_LOCAL_DIRS:
             self._path_item(root, HOME / ".local/share" / d, FRIENDLY.get(d, d),
                             private=d in PRIVATE_NAMES)
@@ -340,6 +352,34 @@ class Scanner:
                 root.add(Item(id="covered:pictures-loose", label="Images directly in Pictures",
                               kind=COVERED, paths=loose, note=f"{len(loose)} files"))
         self._path_item(root, HOME / ".local/share/wallpapers", "Wallpaper collection")
+        if self.mode == "migrate":
+            self._wallpapers_elsewhere(root)
+
+    def _name_personal_folders(self) -> None:
+        """Say plainly what a backup of settings and apps does not contain."""
+        names = [p.name for p in _dirs(HOME)
+                 if not p.name.startswith((".", "kde-migrate-", "kde-themepack-", "HermitCrab-"))
+                 and p.name not in ("Applications", "AppImages", "Pictures") and any(True for _ in _ls(p))]
+        if names:
+            shown = ", ".join(names[:8]) + (f" and {len(names) - 8} more" if len(names) > 8 else "")
+            self.warnings.append(
+                f"Your own files are NOT in this backup: {shown}. HermitCrab moves settings, apps "
+                "and themes. From Pictures it takes images only. Copy your files separately.")
+
+    def _wallpapers_elsewhere(self, root: Item) -> None:
+        """The wallpaper in use may live anywhere, e.g. in ~/Downloads."""
+        try:
+            text = (HOME / ".config/plasma-org.kde.plasma.desktop-appletsrc").read_text(errors="replace")
+        except OSError:
+            return
+        for raw in dict.fromkeys(re.findall(r"^Image=(.+)$", text, re.M)):
+            p = raw.removeprefix("file://")
+            if not os.path.exists(p):
+                p = urllib.parse.unquote(p)
+            known = any(l.paths and (p == l.paths[0] or p.startswith(l.paths[0] + "/"))
+                        for l in root.leaves())
+            if os.path.exists(p) and p.startswith(str(HOME) + "/") and not known:
+                self._path_item(root, p, note="wallpaper in use")
 
     # ── Theme pack only ──────────────────────────────────────────────────────
     def _scan_spicetify(self, root: Item) -> None:
@@ -553,6 +593,11 @@ class Scanner:
             ("Brave", HOME / ".config/BraveSoftware/Brave-Browser", ["brave-bin", "brave"]),
             ("Zen Browser", HOME / ".zen", ["zen-browser-bin", "zen-browser"]),
             ("Firefox", HOME / ".mozilla/firefox", ["firefox"]),
+            ("LibreWolf", HOME / ".librewolf", ["librewolf-bin", "librewolf"]),
+            # newer installs keep the profile in ~/.config
+            ("Zen Browser (~/.config)", HOME / ".config/zen", []),
+            ("Firefox (~/.config)", HOME / ".config/mozilla/firefox", []),
+            ("LibreWolf (~/.config)", HOME / ".config/librewolf/librewolf", []),
         ]
         for label, d, pkgs in browsers:
             pkg = next((p for p in pkgs if p in installed), None)
@@ -625,11 +670,36 @@ class Scanner:
         if g.children:
             root.add(g)
 
-        g = Item(id="group:other:dot", label="Other hidden folders in home")
+        # Plasma add-ons no other section knows (shells, layouts, wallpaper plugins)
+        g = Item(id="group:other:plasma", label="Other Plasma add-ons")
+        for p in _ls(HOME / ".local/share/plasma"):
+            if p.name not in ("desktoptheme", "look-and-feel", "plasmoids"):
+                self._path_item(g, p, kind=EXTRA)
+        if g.children:
+            root.add(g)
+
+        g = Item(id="group:other:launchers", label="Menu entries you made")
+        for p in _ls(HOME / ".local/share/applications"):
+            if p.suffix == ".desktop" and p.is_file():
+                try:
+                    text = p.read_text(errors="replace")
+                except OSError:
+                    continue
+                if re.search(r"^Exec=", text, re.M) and not GENERATED_LAUNCHER.search(text):
+                    self._path_item(g, p, self._parse_desktop(str(p)).get("name"), kind=EXTRA,
+                                    note=p.name)
+        if g.children:
+            root.add(g)
+
+        self._path_item(root, HOME / ".local/state", "App state (~/.local/state)", kind=EXTRA)
+
+        g = Item(id="group:other:dot", label="Other hidden files and folders in home")
         for p in _ls(HOME):
             if not p.name.startswith(".") or p.name in HANDLED_DOTDIRS:
                 continue
-            if str(p) in self.claimed or not p.is_dir():
+            if p.name.startswith((".Trash-", ".xsession-errors", ".hermitcrab-", ".kde-restore-")):
+                continue
+            if str(p) in self.claimed:
                 continue
             redl = p.name in REDOWNLOADABLE_DOTDIRS
             self._path_item(g, p, kind=EXTRA, default=not redl,

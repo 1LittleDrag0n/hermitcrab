@@ -23,6 +23,12 @@ source "$SCRIPT_DIR/kde-lib.sh" || { echo "kde-lib.sh not found next to this scr
 # shellcheck source=hc-system.sh
 source "$SCRIPT_DIR/hc-system.sh" || { echo "hc-system.sh not found next to this script"; exit 1; }
 
+if [ "$(id -u)" = 0 ]; then
+    error "Don't run this as root: it would back up root's home folder, not yours."
+    error "Run it as your normal user. It asks for your password when it needs it."
+    exit 1
+fi
+
 # ── Arguments ────────────────────────────────────────────────────────────────
 DEST_ARG=""
 ENCRYPT="${KP_ENCRYPT:-no}"
@@ -43,8 +49,16 @@ FINAL_DIR="$(dirname "$FINAL")"
 NAME="$(basename "$FINAL")"
 ARCHIVE="$FINAL_DIR/$NAME.tar.gz"
 [ "$ENCRYPT" = "yes" ] && ARCHIVE="$ARCHIVE.gpg"
-mkdir -p "$FINAL_DIR"
+mkdir -p "$FINAL_DIR" 2>/dev/null
+FINAL_DIR="$(cd "$FINAL_DIR" 2>/dev/null && pwd)" && [ -w "$FINAL_DIR" ] || {
+    error "Can't write to $(dirname "$FINAL"). Is the drive plugged in and writable?"; exit 1; }
+FINAL="$FINAL_DIR/$NAME"
+ARCHIVE="$FINAL.tar.gz"
+[ "$ENCRYPT" = "yes" ] && ARCHIVE="$ARCHIVE.gpg"
 OUT="$FINAL"
+if [ -e "$OUT" ] || [ -e "$ARCHIVE" ]; then
+    error "$OUT already exists. Pick another name, an old backup is never overwritten."; exit 1
+fi
 
 # Staging: with a password + delete, build the (unencrypted) folder on THIS
 # computer's drive and write only the encrypted file to the backup drive. On
@@ -54,21 +68,55 @@ OUT="$FINAL"
 STAGE_ROOT="$HOME/.local/state/hermitcrab/staging"
 STAGED=no
 KEEP_STAGE=no
-if [ "$ENCRYPT" = "yes" ] && [ "$DELETE_FOLDER" = "yes" ]; then
+est="${KP_ESTIMATE_BYTES:-0}"
+FOLDER_NOTE=""
+
+# USB sticks are usually FAT/exFAT. Those can't store links or permissions, so
+# a folder copied there would be quietly damaged. An archive file is fine.
+if ! kp_keeps_files "$FINAL_DIR"; then
+    fs=$(kp_fstype "$FINAL_DIR")
     mkdir -p "$STAGE_ROOT" && chmod 700 "$STAGE_ROOT"
-    est="${KP_ESTIMATE_BYTES:-0}"
-    free=$(df -B1 --output=avail "$STAGE_ROOT" 2>/dev/null | tail -1)
+    if ! kp_keeps_files "$STAGE_ROOT"; then
+        error "This drive (${fs:-unknown format}) can't hold Linux files, and neither can your home folder."; exit 1
+    fi
+    if [ "$fs" = "vfat" ] && [ "$est" -gt $(( 8 * 1024 * 1024 * 1024 )) ]; then
+        error "This drive is formatted as FAT32, which can't hold a file over 4 GB."
+        error "Your backup is about $(kp_gb "$est"). Use another drive, or format this one as exFAT or ext4."
+        exit 1
+    fi
+    free=$(kp_free "$STAGE_ROOT")
+    if [ "$est" -gt 0 ] && [ "${free:-0}" -lt $(( est + 1024 * 1024 * 1024 )) ]; then
+        error "This drive's format (${fs:-unknown}) can't hold the backup folder, so it has to be"
+        error "prepared on your home drive first. That needs $(kp_gb "$est"), and only $(kp_gb "$free") is free there."
+        exit 1
+    fi
+    OUT="$STAGE_ROOT/$NAME"; STAGED=yes; DELETE_FOLDER=yes
+    FOLDER_NOTE="this drive's format (${fs:-unknown}) can't hold the folder, so you get the archive file only"
+elif [ "$ENCRYPT" = "yes" ] && [ "$DELETE_FOLDER" = "yes" ]; then
+    mkdir -p "$STAGE_ROOT" && chmod 700 "$STAGE_ROOT"
+    free=$(kp_free "$STAGE_ROOT")
     if ! kp_same_fs "$STAGE_ROOT" "$FINAL_DIR" && [ "$est" -gt 0 ] && \
        [ "${free:-0}" -gt $(( est + 2 * 1024 * 1024 * 1024 )) ]; then
         OUT="$STAGE_ROOT/$NAME"
         STAGED=yes
     fi
 fi
-# the staging area must never end up inside its own backup
-KP_EXCLUDES+=("$HOME/.local/state/hermitcrab")
+if [ "$STAGED" = no ] && [ "$est" -gt 0 ]; then
+    free=$(kp_free "$FINAL_DIR")
+    if [ "${free:-0}" -lt "$est" ]; then
+        error "Not enough room: the backup needs at least $(kp_gb "$est"), and only $(kp_gb "$free") is free on that drive."
+        exit 1
+    fi
+fi
+# the backup must never end up inside itself
+KP_EXCLUDES+=("$HOME/.local/state/hermitcrab" "$FINAL")
+# This PC's KDE Connect identity: two devices with the same one can't pair.
+[ "${KP_GUI:-0}" = "1" ] || KP_EXCLUDES+=("$HOME/.config/kdeconnect")
 
+KP_PROBLEMS=$(mktemp)
 _migrate_exit() {
     cleanup_owner_cache
+    rm -f "$KP_PROBLEMS"
     kp_forget_password
     # cancelled while writing the archive → don't leave a half file behind
     if [ "${ARCHIVING:-no}" = "yes" ] && [ -n "${ARCHIVE:-}" ]; then
@@ -79,6 +127,7 @@ _migrate_exit() {
     if [ "$STAGED" = "yes" ] && [ "$KEEP_STAGE" != "yes" ] && [ -d "$OUT" ]; then
         rm -rf "$OUT"
     fi
+    kp_end_log
 }
 trap _migrate_exit EXIT
 # Without these, a cancel (SIGTERM from the app, Ctrl+C in a terminal) kills
@@ -97,14 +146,11 @@ if [ "$ENCRYPT" = "yes" ]; then
     fi
 fi
 
-mkdir -p "$OUT"
-chmod 700 "$OUT"
-if [ "$DELETE_FOLDER" = "yes" ]; then
-    LOG="$FINAL_DIR/$NAME.log"     # outside the folder, so it survives deletion
-else
-    LOG="$OUT/backup.log"
-fi
-exec > >(tee -a "$LOG") 2>&1
+mkdir -p "$OUT" && chmod 700 "$OUT" || { error "Could not create $OUT"; exit 1; }
+# Next to the archive, never inside the folder: it is still being written
+# while the folder is packed and compared.
+LOG="$FINAL_DIR/$NAME.log"
+kp_start_log "$LOG"
 
 echo -e "${BOLD}${CYAN}"
 cat << 'BANNER'
@@ -119,6 +165,7 @@ echo "  Started     : $(date)"
 [ "$ENCRYPT" = "yes" ] && echo "  Password    : yes (AES-256)"
 [ "$DELETE_FOLDER" = "yes" ] && echo "  Folder      : deleted after the archive is verified"
 [ "$STAGED" = "yes" ] && echo "  Building on : this computer's drive (only the locked file goes to the backup drive)"
+[ -n "$FOLDER_NOTE" ] && echo "  Note        : $FOLDER_NOTE"
 echo ""
 echo -e "  ${RED}⚠  Contains WiFi passwords, SSH/GPG keys, browser data.${NC}"
 echo -e "  ${RED}   Keep this archive private. Do NOT share it.${NC}"
@@ -175,7 +222,7 @@ for base in /usr/share/plasma/desktoptheme /usr/share/plasma/look-and-feel \
         if [ -z "$(owner_of "$d")" ]; then
             rel="${d#/usr/share/}"
             mkdir -p "$T/system-unowned/$(dirname "$rel")"
-            kp_cp "$d" "$T/system-unowned/$rel" 2>/dev/null && \
+            kp_cp "$d" "$T/system-unowned/$rel" && \
                 success "Unowned system theme: $rel"
         fi
     done
@@ -193,7 +240,7 @@ mkdir -p "$I/system-unowned"
 for d in /usr/share/icons/*/; do
     [ -d "$d" ] || continue
     if [ -z "$(owner_of "$d")" ]; then
-        kp_cp "$d" "$I/system-unowned/$(basename "$d")" 2>/dev/null && \
+        kp_cp "$d" "$I/system-unowned/$(basename "$d")" && \
             success "Unowned system icon/cursor: $(basename "$d")"
     fi
 done
@@ -224,12 +271,15 @@ for d in /usr/share/sddm/themes/*/; do
     [ -d "$d" ] || continue
     tname=$(basename "$d")
     if [ -z "$(owner_of "$d")" ]; then
-        kp_cp "$d" "$S/themes/$tname" 2>/dev/null && success "SDDM theme (yours): $tname"
+        kp_cp "$d" "$S/themes/$tname" && success "SDDM theme (yours): $tname"
     else
         skipmsg "SDDM theme $tname → package $(owner_of "$d")"
     fi
 done
 safe_copy_dir "$HOME/.local/share/sddm" "$S/user-sddm"
+# Which theme is in use (the last file that sets it wins, as in SDDM)
+cat /usr/lib/sddm/sddm.conf.d/*.conf /etc/sddm.conf.d/*.conf /etc/sddm.conf 2>/dev/null | \
+    awk -F= '/^\[/ { on = ($0 == "[Theme]") } on && $1 == "Current" && $2 != "" { t = $2 } END { if (t) print t }' > "$S/active-theme"
 
 # =============================================================================
 header "6 · Widgets & KWin effects"
@@ -239,7 +289,7 @@ classify_plasmoids "$W/plasmoids"
 
 while IFS= read -r d; do
     [ -d "$d" ] || continue
-    kp_cp "$d" "$W/files/$(basename "$d")" 2>/dev/null
+    kp_cp "$d" "$W/files/$(basename "$d")"
 done < "$W/plasmoids.files"
 
 safe_copy_dir "$HOME/.local/share/kwin/scripts" "$W/kwin-scripts"
@@ -278,6 +328,21 @@ safe_copy_dir "$HOME/.local/share/wallpapers" "$WP/local-wallpapers"
 # Record which wallpapers are actually in use
 grep -oP '(?<=^Image=).*' "$HOME/.config/plasma-org.kde.plasma.desktop-appletsrc" 2>/dev/null | \
     sort -u > "$WP/in-use.txt"
+# The current wallpaper may live anywhere, e.g. in ~/Downloads
+while IFS= read -r f; do
+    f=$(kp_wallpaper_path "$f")
+    [ -e "$f" ] || continue
+    case "$f" in
+        "$HOME"/.local/share/wallpapers/*) ;;
+        "$HOME"/*)
+            rel="${f#"$HOME"/}"
+            [ -e "$WP/Pictures/${rel#Pictures/}" ] && continue
+            mkdir -p "$OUT/apps/extra/home/$(dirname "$rel")"
+            kp_cp "$f" "$OUT/apps/extra/home/$rel" && success "Wallpaper in use: ~/$rel" ;;
+        /usr/*) ;;
+        *) problem "Your wallpaper $f is outside your home folder and not in the backup" ;;
+    esac
+done < "$WP/in-use.txt"
 
 # =============================================================================
 header "9 · Packages"
@@ -313,29 +378,10 @@ A="$OUT/apps"; mkdir -p "$A/config" "$A/home" "$A/local"
 if [ "${KP_GUI:-0}" = "1" ]; then
     info "App folders were chosen in HermitCrab — see section 10b"
 else
-for app in \
-    fish zsh bash starship.toml \
-    nvim vim helix \
-    alacritty kitty wezterm foot ghostty \
-    htop btop fastfetch neofetch \
-    mpv vlc \
-    Code VSCodium code-flags.conf \
-    obsidian discord \
-    spicetify \
-    MangoHud vkBasalt gamemode \
-    Thunar pcmanfm ranger lf yazi \
-    rofi wofi dunst \
-    OpenRGB \
-    qt5ct qt6ct \
-    nwg-look \
-    keepassxc \
-    syncthing \
-    micro zellij tmux \
-    gh git lazygit \
-    pipewire wireplumber \
-    autostart-scripts; do
-    safe_copy "$HOME/.config/$app" "$A/config/$app"
-done
+    # Same result as the app with its default ticks: every settings and data
+    # folder another section doesn't handle. Very large ones are named, not copied.
+    KP_INCLUDE_FILE=$(mktemp)
+    kp_default_includes > "$KP_INCLUDE_FILE"
 fi
 
 for f in .bashrc .bash_profile .bash_aliases .bash_logout \
@@ -362,15 +408,21 @@ header "10b · App data selected in HermitCrab"
 # Stored mirrored under apps/extra/home/ so restore can drop it back in place.
 XH="$A/extra/home"; mkdir -p "$XH"
 while IFS= read -r p || [ -n "$p" ]; do
-    [ -n "$p" ] && [ -e "$p" ] || continue
+    [ -n "$p" ] || continue
+    [ -e "$p" ] || [ -L "$p" ] || { problem "~${p#"$HOME"}: disappeared before it could be copied"; continue; }
     case "$p" in
         "$HOME"/*) rel="${p#"$HOME"/}" ;;
-        *) warn "Outside your home folder, skipped: $p"; continue ;;
+        *) problem "Outside your home folder, skipped: $p"; continue ;;
     esac
-    mkdir -p "$XH/$(dirname "$rel")"
-    kp_cp "$p" "$XH/$(dirname "$rel")/" 2>/dev/null && success "App data: ~/$rel" || \
-        warn "Copy failed: ~/$rel"
+    # parents keep the permissions they have in your home
+    d=""
+    while IFS= read -r part; do
+        d="$d${d:+/}$part"
+        [ -d "$XH/$d" ] || { mkdir "$XH/$d" && chmod --reference="$HOME/$d" "$XH/$d"; }
+    done < <(dirname "$rel" | tr '/' '\n' | grep -vx '\.')
+    kp_cp "$p" "$XH/$rel" && success "App data: ~/$rel"
 done < "$KP_INCLUDE_FILE"
+[ "${KP_GUI:-0}" = "1" ] || rm -f "$KP_INCLUDE_FILE"
 fi
 
 # =============================================================================
@@ -396,15 +448,21 @@ copy_profile() {
     local src="$1" dst="$2"
     [ -d "$src" ] || return
     if is_excluded "$src"; then skipmsg "Excluded: $(_kp_short "$src")"; return; fi
-    mkdir -p "$dst"
+    if [ -L "$src/lock" ] || [ -L "$(dirname "$src")/SingletonLock" ]; then
+        if pgrep -u "$(id -u)" -x "$3" &>/dev/null; then
+            warn "$3 is open. The copy is usually fine, but close it for a clean one."
+        fi
+    fi
     if command -v rsync &>/dev/null; then
         local -a extra=(); local r
-        while IFS= read -r r; do [ -n "$r" ] && extra+=("--exclude=/$r"); done < <(_kp_excluded_children "$src")
-        rsync -a "${BROWSER_EXCLUDE[@]}" "${extra[@]}" "$src/" "$dst/" 2>/dev/null
+        while IFS= read -r r; do [ -n "$r" ] && extra+=("$(_kp_rsync_exclude "$r")"); done < <(_kp_excluded_children "$src")
+        mkdir -p "$dst"
+        _kp_copy "Browser profile $(_kp_short "$src")" rsync -a "${BROWSER_EXCLUDE[@]}" ${extra[@]+"${extra[@]}"} "$src/" "$dst/" || return
     else
-        cp -a "$src/." "$dst/" 2>/dev/null
-        for pat in key4.db logins.json 'Login Data' Cache GPUCache; do
-            find "$dst" -name "$pat" -exec rm -rf {} + 2>/dev/null
+        mkdir -p "$dst"
+        _kp_copy "Browser profile $(_kp_short "$src")" cp -a "$src/." "$dst/" || return
+        for pat in "${BROWSER_EXCLUDE[@]}"; do
+            find "$dst" -name "${pat#--exclude=}" -prune -exec rm -rf {} + 2>/dev/null
         done
     fi
     success "Profile: $(basename "$src")"
@@ -415,21 +473,22 @@ if [ -d "$BRAVE" ] && ! is_excluded "$BRAVE"; then
     mkdir -p "$B/brave"
     safe_copy "$BRAVE/Local State" "$B/brave/Local State"
     for p in "$BRAVE/Default" "$BRAVE"/Profile\ *; do
-        [ -d "$p" ] && copy_profile "$p" "$B/brave/$(basename "$p")"
+        [ -d "$p" ] && copy_profile "$p" "$B/brave/$(basename "$p")" brave
     done
 fi
 
-for pair in "zen:$HOME/.zen" "firefox:$HOME/.mozilla/firefox"; do
-    name="${pair%%:*}"; dir="${pair#*:}"
+# kp_browser_dirs: Firefox family, old and new (~/.config) locations
+while IFS=: read -r name dir <&3; do
     [ -d "$dir" ] || continue
     if is_excluded "$dir"; then skipmsg "Excluded: $name"; continue; fi
     mkdir -p "$B/$name"
     safe_copy "$dir/profiles.ini" "$B/$name/profiles.ini"
     safe_copy "$dir/installs.ini" "$B/$name/installs.ini"
     while IFS= read -r pp; do
-        [ -d "$dir/$pp" ] && copy_profile "$dir/$pp" "$B/$name/$pp"
-    done < <(grep -oP '(?<=Path=).*' "$dir/profiles.ini" 2>/dev/null)
-done
+        case "$pp" in /*) problem "Browser profile $pp is stored outside $(_kp_short "$dir") and was not copied"; continue ;; esac
+        [ -d "$dir/$pp" ] && copy_profile "$dir/$pp" "$B/$name/$pp" "${name%-config}"
+    done < <(grep -oP '(?<=^Path=).*' "$dir/profiles.ini" 2>/dev/null)
+done 3< <(kp_browser_dirs)
 
 # =============================================================================
 header "12 · Network & power"
@@ -441,7 +500,7 @@ if [ -d /etc/NetworkManager/system-connections ] && ! is_excluded /etc/NetworkMa
         chmod -R 600 "$N/nm-connections"/* 2>/dev/null
         success "NetworkManager connections (WiFi/VPN)"
     else
-        warn "Could not read NetworkManager connections"
+        problem "WiFi and VPN passwords: could not be read (was the password entered?)"
     fi
 fi
 safe_copy /etc/tlp.conf          "$N/tlp.conf"
@@ -454,14 +513,21 @@ header "13 · SSH & GPG"
 # =============================================================================
 K="$OUT/keys"; mkdir -p "$K"; chmod 700 "$K"
 if [ -d "$HOME/.ssh" ] && ! is_excluded "$HOME/.ssh"; then
-    kp_cp "$HOME/.ssh" "$K/ssh" && chmod -R 700 "$K/ssh" && success "SSH keys"
+    kp_cp "$HOME/.ssh" "$K/ssh" && success "SSH keys"
 fi
 if command -v gpg &>/dev/null && ! is_excluded "@gpg"; then
     gpg --export --armor             > "$K/gpg-public.asc"     2>/dev/null
     gpg --export-secret-keys --armor > "$K/gpg-private.asc"    2>/dev/null
     gpg --export-ownertrust          > "$K/gpg-ownertrust.txt" 2>/dev/null
+    for f in gpg.conf gpg-agent.conf scdaemon.conf dirmngr.conf; do
+        safe_copy "$HOME/.gnupg/$f" "$K/gnupg-conf/$f"
+    done
     chmod 600 "$K"/gpg-*.asc 2>/dev/null
-    success "GPG keys"
+    if gpg --batch --list-secret-keys --with-colons 2>/dev/null | grep -q '^sec' && ! [ -s "$K/gpg-private.asc" ]; then
+        problem "GPG private keys: could not be exported (was the key's password entered?)"
+    else
+        success "GPG keys"
+    fi
 fi
 
 # =============================================================================
@@ -491,6 +557,11 @@ scan_qml_deps "$OUT/qml-deps.txt" \
     "$HOME/.local/share/aurorae"
 success "QML dependency list written"
 
+# leftovers of running programs that no archive can hold
+find "$OUT" -type s -delete 2>/dev/null
+{ echo "FORMAT=2"; echo "LINKS=$(find "$OUT" -type l | wc -l)"; echo "PROBLEMS=$(kp_problem_count)"; echo "COMPLETE=yes"; } >> "$OUT/MANIFEST"
+[ -s "$KP_PROBLEMS" ] && cp "$KP_PROBLEMS" "$OUT/PROBLEMS.txt"
+
 if [ "$ENCRYPT" = "yes" ]; then
     info "Compressing and encrypting (AES-256)..."
 else
@@ -500,41 +571,55 @@ ARCHIVE_OK=no
 ARCHIVING=yes
 kp_make_archive "$OUT" "$ARCHIVE" "$ENCRYPT"
 make_rc=$?
-ARCHIVING=no
 if [ $make_rc -eq 0 ]; then
     ARCHIVE_OK=yes
     success "Archive created: $(basename "$ARCHIVE")"
     [ "$ENCRYPT" = "yes" ] && chmod 600 "$ARCHIVE"
 else
-    error "Archive creation failed"
+    problem "The archive could not be created. $(kp_gb "$(kp_free "$FINAL_DIR")") is free on that drive."
+    [ "$(kp_fstype "$FINAL_DIR")" = "vfat" ] && \
+        problem "That drive is FAT32, which can't hold a file over 4 GB. Use exFAT, ext4 or another drive."
 fi
 
-FOLDER_DELETED=no
-if [ "$DELETE_FOLDER" = "yes" ]; then
-    if [ "$ARCHIVE_OK" != "yes" ]; then
-        KEEP_STAGE=yes
-        warn "Keeping the folder because the archive could not be created"
+# Always checked, whether or not the folder is deleted: a backup nobody has
+# read back is only a hope.
+if [ "$ARCHIVE_OK" = "yes" ]; then
+    sync -f "$ARCHIVE" 2>/dev/null
+    info "Verifying: reading the archive back and comparing every file..."
+    if kp_verify_archive "$ARCHIVE" "$OUT"; then
+        success "Archive verified — every file reads back correctly"
     else
-        info "Verifying the archive (reading every file back)..."
-        if kp_verify_archive "$ARCHIVE"; then
-            success "Archive verified — every file reads back correctly"
-            rm -rf "$OUT" && FOLDER_DELETED=yes && success "Backup folder deleted"
-        else
-            KEEP_STAGE=yes
-            ARCHIVE_OK=no
-            error "Verification FAILED — the archive is damaged. Keeping the folder."
-        fi
+        ARCHIVE_OK=no
+        problem "The archive is damaged or incomplete. Don't rely on it."
+        mv -f "$ARCHIVE" "$ARCHIVE.DAMAGED" 2>/dev/null
     fi
 fi
 
+ARCHIVING=no      # until here, a cancel removes the unchecked archive
+
+FOLDER_DELETED=no
+if [ "$DELETE_FOLDER" = "yes" ]; then
+    if [ "$ARCHIVE_OK" = "yes" ]; then
+        rm -rf "$OUT" && FOLDER_DELETED=yes && success "Backup folder deleted"
+    else
+        KEEP_STAGE=yes
+        warn "Keeping the folder, because the archive isn't good"
+    fi
+fi
+
+NPROB=$(kp_problem_count)
 echo ""
-if [ "$ARCHIVE_OK" = "yes" ]; then
+if [ "$ARCHIVE_OK" = "yes" ] && [ "$NPROB" -gt 0 ]; then
+echo -e "${BOLD}${YELLOW}╔════════════════════════════════════════╗${NC}"
+echo -e "${BOLD}${YELLOW}║   BACKUP MADE, BUT SOMETHING IS MISSING ║${NC}"
+echo -e "${BOLD}${YELLOW}╚════════════════════════════════════════╝${NC}"
+elif [ "$ARCHIVE_OK" = "yes" ]; then
 echo -e "${BOLD}${GREEN}╔════════════════════════════════════════╗${NC}"
 echo -e "${BOLD}${GREEN}║        MIGRATE BACKUP COMPLETE         ║${NC}"
 echo -e "${BOLD}${GREEN}╚════════════════════════════════════════╝${NC}"
 else
 echo -e "${BOLD}${RED}╔════════════════════════════════════════╗${NC}"
-echo -e "${BOLD}${RED}║      BACKUP FINISHED WITH PROBLEMS     ║${NC}"
+echo -e "${BOLD}${RED}║       THERE IS NO USABLE ARCHIVE       ║${NC}"
 echo -e "${BOLD}${RED}╚════════════════════════════════════════╝${NC}"
 fi
 echo ""
@@ -543,7 +628,8 @@ echo -e "  Folder  : ${CYAN}$OUT${NC}  ($(du -sh "$OUT" 2>/dev/null | cut -f1))"
 fi
 [ -f "$ARCHIVE" ] && \
 echo -e "  Archive : ${CYAN}$ARCHIVE${NC}  ($(du -sh "$ARCHIVE" 2>/dev/null | cut -f1))"
-[ "$DELETE_FOLDER" = "yes" ] && echo -e "  Log     : ${CYAN}$LOG${NC}"
+echo -e "  Log     : ${CYAN}$LOG${NC}"
+kp_print_problems
 echo ""
 if [ "$ENCRYPT" = "yes" ] && [ "$ARCHIVE_OK" = "yes" ]; then
 echo -e "  ${GREEN}🔒 Password protected (AES-256).${NC}"
@@ -552,6 +638,8 @@ else
 echo -e "  ${RED}⚠  PRIVATE — contains keys and credentials. Do not share.${NC}"
 fi
 echo ""
-echo    "  Restore with:  ./kde-restore.sh $ARCHIVE"
-echo ""
+[ "$ARCHIVE_OK" = "yes" ] && echo "  Restore with:  ./kde-restore.sh $ARCHIVE" && echo ""
+# 0 = everything, 10 = good archive but something could not be included
 [ "$ARCHIVE_OK" = "yes" ] || exit 1
+[ "$NPROB" -eq 0 ] || exit 10
+exit 0

@@ -18,7 +18,23 @@ source "$SCRIPT_DIR/kde-lib.sh" || { echo "kde-lib.sh not found next to this scr
 # shellcheck source=hc-system.sh
 source "$SCRIPT_DIR/hc-system.sh" || { echo "hc-system.sh not found next to this script"; exit 1; }
 
-trap cleanup_owner_cache EXIT
+if [ "$(id -u)" = 0 ]; then
+    error "Don't run this as root: it would pack root's theme, not yours."; exit 1
+fi
+
+KP_PROBLEMS=$(mktemp)
+STAGED=no
+_pack_exit() {
+    cleanup_owner_cache
+    [ "${ARCHIVING:-no}" = yes ] && rm -f "$ARCHIVE"
+    [ "$STAGED" = yes ] && rm -rf "$OUT"
+    rm -f "$KP_PROBLEMS"
+    kp_end_log
+}
+trap _pack_exit EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 # ── Arguments ────────────────────────────────────────────────────────────────
 # Usage: ./kde-themepack.sh [dest] [--include PATH]... [--no-sweep]
@@ -39,10 +55,25 @@ while [ $# -gt 0 ]; do
 done
 
 OUT="$(resolve_dest "$DEST_ARG" "kde-themepack")"
-ARCHIVE="${OUT}.tar.gz"
-mkdir -p "$OUT"
-LOG="$OUT/export.log"
-exec > >(tee -a "$LOG") 2>&1
+FINAL_DIR="$(dirname "$OUT")"; NAME="$(basename "$OUT")"
+mkdir -p "$FINAL_DIR" 2>/dev/null
+FINAL_DIR="$(cd "$FINAL_DIR" 2>/dev/null && pwd)" && [ -w "$FINAL_DIR" ] || {
+    error "Can't write to $(dirname "$OUT"). Is the drive plugged in and writable?"; exit 1; }
+OUT="$FINAL_DIR/$NAME"
+ARCHIVE="$OUT.tar.gz"
+if [ -e "$OUT" ] || [ -e "$ARCHIVE" ]; then
+    error "$OUT already exists. Pick another name."; exit 1
+fi
+# FAT/exFAT sticks can't hold icon themes (they are full of links): build the
+# folder at home and put only the archive on the stick.
+if ! kp_keeps_files "$FINAL_DIR"; then
+    OUT="$HOME/.local/state/hermitcrab/staging/$NAME"; STAGED=yes
+fi
+mkdir -p "$OUT" || { error "Could not create $OUT"; exit 1; }
+# The log and the list of what was left out name your folders and user, so
+# they stay with you, next to the pack.
+LOG="$FINAL_DIR/$NAME.log"
+kp_start_log "$LOG"
 
 echo -e "${BOLD}${CYAN}"
 cat << 'BANNER'
@@ -404,10 +435,20 @@ header "8 · Wallpapers (in use only)"
 # =============================================================================
 WP="$OUT/wallpapers"; mkdir -p "$WP"
 grep -oP '(?<=^Image=).*' "$HOME/.config/plasma-org.kde.plasma.desktop-appletsrc" 2>/dev/null | \
-    sed 's|^file://||' | sort -u | while read -r img; do
-    [ -f "$img" ] || continue
-    kp_cp "$img" "$WP/$(basename "$img")" 2>/dev/null && \
-        success "Wallpaper: $(basename "$img")"
+    sort -u | while IFS= read -r raw; do
+    img=$(kp_wallpaper_path "$raw")
+    [ -e "$img" ] || continue
+    raw="${raw#file://}"
+    case "$img" in "$HOME/.local/share/wallpapers/"*) continue ;; esac
+    if [ "${img#/usr/}" != "$img" ] && [ -n "$(owner_of_file "$img")" ]; then continue; fi
+    kp_cp "$img" "$WP/$(basename "$img")" || continue
+    success "Wallpaper: $(basename "$img")"
+    # restored to ~/Pictures/Wallpapers, so the desktop must look for it there
+    for f in "$C/plasma-org.kde.plasma.desktop-appletsrc" "$C/kscreenlockerrc"; do
+        [ -f "$f" ] || continue
+        text=$(cat "$f"; printf x); text="${text%x}"
+        printf '%s' "${text//"$raw"/"$HOME/Pictures/Wallpapers/$(basename "$img")"}" > "$f.tmp" && mv -f "$f.tmp" "$f"
+    done
 done
 safe_copy_dir "$HOME/.local/share/wallpapers" "$WP/local-wallpapers"
 
@@ -497,7 +538,7 @@ done
 
 # ── Auto-sweep for anything unrecognised ─────────────────────────────────────
 if [ "$DO_SWEEP" = "yes" ]; then
-    SWEEP="$OUT/UNSHIPPED-PATHS.txt"
+    SWEEP="$FINAL_DIR/$NAME-not-included.txt"
     sweep_unknown_paths "$SWEEP" \
         "${RICE_CONFIG_PATHS[@]}" "${RICE_LOCAL_SHARE_PATHS[@]}" \
         gtk-3.0 gtk-4.0 fontconfig spicetify systemd environment.d \
@@ -755,6 +796,9 @@ filter_pkgs "$DEPS/aur.txt"
 header "11 · Security scan"
 # =============================================================================
 write_manifest "$OUT" "themepack" "yes"
+kp_anonymize "$OUT"
+find "$OUT" -type s -delete 2>/dev/null
+{ echo "HOMEDIR=/HERMITCRAB-HOME"; echo "FORMAT=2"; echo "COMPLETE=yes"; } >> "$OUT/MANIFEST"
 
 cat > "$OUT/README.md" << 'READMEEOF'
 # KDE Plasma 6 Theme Pack
@@ -821,15 +865,28 @@ READMEEOF
 
 if scan_for_secrets "$OUT"; then
     info "Compressing..."
-    tar -czf "$ARCHIVE" \
-        --exclude='*/.snapshots/*' \
-        --warning=no-file-changed \
-        -C "$(dirname "$OUT")" "$(basename "$OUT")" 2>/dev/null
+    ARCHIVING=yes
+    KP_TAR_OWNER=anonymous
+    kp_make_archive "$OUT" "$ARCHIVE" no; rc=$?
+    ARCHIVING=no
+    if [ $rc -eq 0 ]; then
+        info "Verifying: reading the archive back and comparing every file..."
+        kp_verify_archive "$ARCHIVE" "$OUT"; rc=$?
+    fi
+    if [ $rc -ne 0 ]; then
+        rm -f "$ARCHIVE"
+        problem "The archive could not be created correctly. $(kp_gb "$(kp_free "$FINAL_DIR")") is free on that drive."
+        kp_print_problems
+        exit 1
+    fi
+    success "Archive verified"
     echo ""
     echo -e "${BOLD}${GREEN}╔════════════════════════════════════════╗${NC}"
     echo -e "${BOLD}${GREEN}║       THEME PACK READY TO SHARE        ║${NC}"
     echo -e "${BOLD}${GREEN}╚════════════════════════════════════════╝${NC}"
     echo ""
+    kp_print_problems
+    [ "$STAGED" = yes ] || \
     echo -e "  Folder  : ${CYAN}$OUT${NC}  ($(du -sh "$OUT" 2>/dev/null | cut -f1))"
     [ -f "$ARCHIVE" ] && \
     echo -e "  Archive : ${CYAN}$ARCHIVE${NC}  ($(du -sh "$ARCHIVE" 2>/dev/null | cut -f1))"
@@ -837,6 +894,7 @@ if scan_for_secrets "$OUT"; then
     echo    "  Send the .tar.gz to your friends — they open it with HermitCrab → Restore."
     echo    "  (Without HermitCrab: the whole scripts folder from the same repo.)"
     echo ""
+    [ "$(kp_problem_count)" -eq 0 ] || exit 10
 else
     echo ""
     echo -e "${BOLD}${RED}╔════════════════════════════════════════╗${NC}"
@@ -844,6 +902,9 @@ else
     echo -e "${BOLD}${RED}╚════════════════════════════════════════╝${NC}"
     echo ""
     echo    "  Sensitive files were found in the export (listed above)."
+    if [ "$STAGED" = yes ]; then
+        STAGED=no; [ ! -d "$OUT" ] || echo "  (The folder is kept so you can look. It holds only what the pack would have.)"
+    fi
     echo    "  Review and delete them from:"
     echo -e "    ${CYAN}$OUT${NC}"
     echo    "  then re-run to build the archive, or compress manually."

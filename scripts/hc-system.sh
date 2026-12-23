@@ -351,6 +351,9 @@ hc_backup_tweaks() {
     fi
     list=$(mktemp); hc_list_tweaks > "$list"
     HCT_N=0
+    if grep -q $'\troot\t' "$list" && ! sudo true; then
+        problem "System tweaks only root can read (boot loader, sudoers): not included, no password was entered"
+    fi
     mkdir -p "$dest/view"; chmod 700 "$dest"; : > "$dest/tweaks.tsv"
     while IFS=$'\t' read -r cat path state pkg sec <&3; do
         is_excluded "@tweak:$path" && continue
@@ -552,7 +555,7 @@ hc_backup_appimages() {
         [ -e "$d" ] && d="$d-$(( n + 1 ))"
         mkdir -p "$d/file" "$d/launchers" "$d/icons"
         if ! cp -a --reflink=auto "$path" "$d/file/"; then
-            warn "Copy failed: $name"; rm -rf "$d"; continue
+            problem "AppImage $name could not be copied"; rm -rf "$d"; continue
         fi
         printf 'PATH=%s\nHOME=%s\nNAME=%s\nORIGIN=%s\n' "$path" "$HOME" "$name" "$origin" > "$d/info"
         for l in "${cols[@]:3}"; do
@@ -613,7 +616,7 @@ hc_restore_appimages() {
             info "$name is already here, kept: $(_kp_short "$new")"
         else
             mkdir -p "$(dirname "$new")"
-            cp -a --reflink=auto "$f" "$new" || { warn "Copy failed: $name"; continue; }
+            cp -a --reflink=auto "$f" "$new" || { problem "AppImage $name could not be restored"; continue; }
         fi
         chmod u+x "$new"
         mkdir -p "$HC_LAUNCHERS"

@@ -18,6 +18,46 @@ success() { echo -e "${GREEN}[OK]${NC}    $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 error()   { echo -e "${RED}[ERR]${NC}   $*"; }
 skipmsg() { echo -e "${BLUE}[SKIP]${NC}  $*"; }
+
+# problem "text" — something the user asked for did NOT happen. Kept in a file
+# (loops run in subshells) and repeated at the end, so it can't scroll past.
+KP_PROBLEMS="${KP_PROBLEMS:-}"
+problem() {
+    echo -e "${RED}[PROBLEM]${NC} $*"
+    [ -n "$KP_PROBLEMS" ] && printf '%s\n' "$*" >> "$KP_PROBLEMS"
+    return 0
+}
+kp_problem_count() { if [ -s "${KP_PROBLEMS:-}" ]; then wc -l < "$KP_PROBLEMS"; else echo 0; fi; }
+kp_print_problems() {
+    local n; n=$(kp_problem_count)
+    [ "$n" -gt 0 ] || return 0
+    echo ""
+    echo -e "${BOLD}${RED}  $n problem(s) — these did not work:${NC}"
+    sed 's/^/    • /' "$KP_PROBLEMS"
+}
+
+# Send all output to the screen and a log. kp_end_log waits until the last
+# line has really been written: without it the end of the output can get lost.
+KP_TEE=""
+kp_start_log() { exec > >(exec tee -a "$1") 2>&1; KP_TEE=$!; }
+kp_end_log() {
+    [ -n "$KP_TEE" ] || return 0
+    local pipe fd i
+    pipe=$(readlink "/proc/$$/fd/1")
+    exec >&- 2>&-
+    # Stopped in the middle of something, bash itself still holds copies of the
+    # old output. tee only ends when the last one is closed.
+    for fd in "/proc/$$/fd"/*; do
+        fd="${fd##*/}"
+        [ "$fd" -gt 2 ] 2>/dev/null && case "$(readlink "/proc/$$/fd/$fd")" in
+            "$pipe"|pipe:*) eval "exec $fd>&-" ;;
+        esac
+    done
+    for i in $(seq 50); do kill -0 "$KP_TEE" 2>/dev/null || break; sleep 0.1; done
+    kill "$KP_TEE" 2>/dev/null
+    KP_TEE=""
+}
+
 header()  { echo -e "\n${BOLD}${GREEN}══ $* ══${NC}"; }
 
 ask() {
@@ -89,34 +129,79 @@ _kp_excluded_children() {
 
 _kp_short() { local p="$1"; echo "${p/#$HOME/\~}"; }
 
-# kp_cp SRC DST — same meaning as `cp -a SRC DST`, but honours exclusions.
+# _kp_copy LABEL COMMAND… — run a copy and look at how it ended.
+# Any file that could not be copied becomes a problem with its name. Files that
+# a running program deleted in the meantime are fine.
+_kp_copy() {
+    local label="$1" errf rc n; shift
+    errf=$(mktemp)
+    LC_ALL=C "$@" 2>"$errf"; rc=$?
+    if [ $rc -ne 0 ]; then
+        grep -vE "cannot (stat|open) .*: No such file or directory|file has vanished|^rsync (error|warning): some files" \
+            "$errf" > "$errf.real"
+        # a non-zero exit without any message is still a failure
+        if [ -s "$errf.real" ] || [ ! -s "$errf" ]; then
+            n=$(grep -c . "$errf.real")
+            head -5 "$errf.real" | sed 's/^/      /'
+            [ "$n" -gt 5 ] && echo "      … and $(( n - 5 )) more"
+            problem "$label: $(head -1 "$errf.real" | sed -E "s/^(cp|rsync|tar): //; s:/\./:/:g" | cut -c1-200)$([ "$n" -gt 1 ] && echo " (+$(( n - 1 )) more)")"
+            rm -f "$errf" "$errf.real"
+            return 4
+        fi
+    fi
+    rm -f "$errf" "$errf.real"
+    return 0
+}
+
+# rsync reads * ? [ in an exclude as wildcards. Only then is \ an escape.
+_kp_rsync_exclude() {
+    case "$1" in
+        *[\*\?\[]*) printf -- '--exclude=/%s\n' "$(printf '%s' "$1" | sed 's/[][*?\\]/\\&/g')" ;;
+        *)          printf -- '--exclude=/%s\n' "$1" ;;
+    esac
+}
+
+# _kp_tree SRC-FOLDER DST-FOLDER — merge SRC into DST, minus excluded entries.
 # Excluded children are skipped DURING the copy (rsync) so an unticked 8 GB
 # cache is never read, not copied and deleted afterwards.
+_kp_tree() {
+    local src="$1" dst="$2" r rc=0
+    local -a rel=() args=()
+    while IFS= read -r r; do [ -n "$r" ] && rel+=("$r"); done < <(_kp_excluded_children "$src")
+    mkdir -p "$dst" || { problem "$(_kp_short "$src"): could not create $dst"; return 4; }
+    if [ ${#rel[@]} -eq 0 ]; then
+        _kp_copy "$(_kp_short "$src")" cp -a "$src/." "$dst/"
+        return
+    fi
+    if command -v rsync >/dev/null 2>&1; then
+        for r in "${rel[@]}"; do args+=("$(_kp_rsync_exclude "$r")"); done
+        _kp_copy "$(_kp_short "$src")" rsync -a "${args[@]}" "$src/" "$dst/"; rc=$?
+    else
+        _kp_copy "$(_kp_short "$src")" cp -a "$src/." "$dst/"; rc=$?
+        for r in "${rel[@]}"; do rm -rf -- "${dst:?}/$r"; done
+    fi
+    for r in "${rel[@]}"; do
+        [ -n "${KP_COPIED[$src/$r]:-}" ] || [ ! -e "$src/$r" ] || skipmsg "Excluded: $(_kp_short "$src/$r")"
+    done
+    return $rc
+}
+
+# kp_cp SRC DST — same meaning as `cp -a SRC DST`, but honours exclusions.
+# Returns 0 copied, 1 nothing there, 3 excluded, 4 failed (already reported).
 kp_cp() {
     local src="${1%/}" dst="${2%/}" target
-    [ -e "$src" ] || return 1
-    # Returns 3 when excluded, so callers' "&& success ..." stays quiet
+    [ -e "$src" ] || [ -L "$src" ] || return 1
     if is_excluded "$src"; then
         # already copied by another section → nothing worth mentioning
         [ -n "${KP_COPIED[$src]:-}" ] || skipmsg "Excluded: $(_kp_short "$src")"
         return 3
     fi
     if [ -d "$dst" ]; then target="$dst/$(basename "$src")"; else target="$dst"; fi
-    local -a rel=(); local r
-    while IFS= read -r r; do [ -n "$r" ] && rel+=("$r"); done < <(_kp_excluded_children "$src")
-    if [ ${#rel[@]} -eq 0 ]; then
-        cp -a "$src" "$dst"
-        return
-    fi
-    if [ -d "$src" ] && command -v rsync >/dev/null 2>&1; then
-        local -a args=()
-        for r in "${rel[@]}"; do args+=("--exclude=/$r"); done
-        mkdir -p "$target" && rsync -a "${args[@]}" "$src/" "$target/"
+    if [ -d "$src" ] && [ ! -L "$src" ]; then
+        _kp_tree "$src" "$target"
     else
-        cp -a "$src" "$dst" || return 1
-        for r in "${rel[@]}"; do rm -rf -- "${target:?}/$r"; done
+        _kp_copy "$(_kp_short "$src")" cp -a "$src" "$target"
     fi
-    for r in "${rel[@]}"; do skipmsg "Excluded: $(_kp_short "$src/$r")"; done
 }
 
 # kp_cp_contents SRC DST — same meaning as `cp -a SRC/. DST/`
@@ -124,22 +209,7 @@ kp_cp_contents() {
     local src="${1%/}" dst="${2%/}"
     [ -d "$src" ] || return 1
     if is_excluded "$src"; then skipmsg "Excluded: $(_kp_short "$src")"; return 3; fi
-    local -a rel=(); local r
-    while IFS= read -r r; do [ -n "$r" ] && rel+=("$r"); done < <(_kp_excluded_children "$src")
-    mkdir -p "$dst"
-    if [ ${#rel[@]} -eq 0 ]; then
-        cp -a "$src/." "$dst/"
-        return
-    fi
-    if command -v rsync >/dev/null 2>&1; then
-        local -a args=()
-        for r in "${rel[@]}"; do args+=("--exclude=/$r"); done
-        rsync -a "${args[@]}" "$src/" "$dst/"
-    else
-        cp -a "$src/." "$dst/" || return 1
-        for r in "${rel[@]}"; do rm -rf -- "${dst:?}/$r"; done
-    fi
-    for r in "${rel[@]}"; do skipmsg "Excluded: $(_kp_short "$src/$r")"; done
+    _kp_tree "$src" "$dst"
 }
 
 # filter_pkgs FILE — drop packages the user unticked
@@ -210,29 +280,150 @@ owner_of_file() {
 }
 
 # ── Copy helpers ──────────────────────────────────────────────────────────────
+# Missing things are normal (nobody has every config file), so they only get a
+# quiet line. A failed copy is a problem and shows up again at the end.
 safe_copy() {
     local src="$1" dst="$2"
-    if [ ! -e "$src" ]; then warn "Not found: $src"; return 0; fi
-    if is_excluded "$src"; then skipmsg "Excluded: $(_kp_short "$src")"; return 0; fi
+    if [ ! -e "$src" ] && [ ! -L "$src" ]; then return 0; fi
     mkdir -p "$(dirname "$dst")"
-    kp_cp "$src" "$dst" 2>/dev/null && success "Copied: $src" || \
-        warn "Copy failed: $src"
+    kp_cp "$src" "$dst" && success "Copied: $(_kp_short "$src")"
+    return 0
 }
 
 safe_copy_dir() {
     local src="$1" dst="$2"
-    if [ ! -d "$src" ]; then warn "Not found: $src"; return 0; fi
-    if is_excluded "$src"; then skipmsg "Excluded: $(_kp_short "$src")"; return 0; fi
-    kp_cp_contents "$src" "$dst" 2>/dev/null && success "Copied dir: $src" || \
-        warn "Copy failed: $src"
+    if [ ! -d "$src" ]; then return 0; fi
+    kp_cp_contents "$src" "$dst" && success "Copied dir: $(_kp_short "$src")"
+    return 0
 }
 
-# Restoring a folder onto an existing folder must MERGE into it. Plain
-# `cp -a dir existing-dir` nests it instead (~/.config/fish/fish).
-safe_restore() {
-    if [ -d "$1" ]; then safe_copy_dir "$1" "$2"; else safe_copy "$1" "$2"; fi
+# ── Putting things back ───────────────────────────────────────────────────────
+# KP_UNDO       folder that collects every file a restore is about to replace
+# KP_OLD_HOME   home folder on the old PC, when it had another name
+KP_UNDO=""
+KP_OLD_HOME=""
+
+# Keep the files DST already has and SRC would replace.
+_kp_keep_old() {
+    local src="$1" dst="$2" keep
+    [ -n "$KP_UNDO" ] || return 0
+    case "$dst" in "$HOME"/*|"$HOME") ;; *) return 0 ;; esac
+    keep="$KP_UNDO/home${dst#"$HOME"}"
+    if [ -d "$src" ] && [ ! -L "$src" ]; then
+        [ -d "$dst" ] || return 0
+        local list; list=$(mktemp)
+        (cd "$src" && find . ! -type d -print0) | while IFS= read -r -d '' f; do
+            { [ -e "$dst/$f" ] || [ -L "$dst/$f" ]; } && ! cmp -s "$src/$f" "$dst/$f" && printf '%s\0' "$f"
+        done > "$list"
+        if [ -s "$list" ]; then
+            mkdir -p "$keep"
+            (cd "$dst" && xargs -0 cp -a --parents -t "$keep") < "$list" 2>/dev/null || \
+                problem "$(_kp_short "$dst"): your previous files could not be kept"
+        fi
+        rm -f "$list"
+    elif [ -e "$dst" ] || [ -L "$dst" ]; then
+        cmp -s "$src" "$dst" && return 0
+        mkdir -p "$(dirname "$keep")" && cp -a "$dst" "$keep" || \
+            problem "$(_kp_short "$dst"): your previous file could not be kept"
+    fi
 }
-safe_restore_dir() { safe_copy_dir "$@"; }
+
+# Text files that name the old home folder (wallpaper, autostart, app paths)
+# get the new one. Only touches files that came from this pack.
+_kp_fix_home() {
+    local src="$1" dst="$2" f rel text new="$HOME" old="$KP_OLD_HOME"
+    [ -n "$old" ] && [ "$old" != "$new" ] || return 0
+    [ "${KP_KEEP_PATHS:-no}" = yes ] && return 0
+    while IFS= read -r -d '' f; do
+        rel="${f#"$src"}"
+        [ -f "$dst$rel" ] && [ ! -L "$dst$rel" ] || continue
+        text=$(cat "$f"; printf x); text="${text%x}"
+        text="${text//"$old/"/"$new/"}"
+        text="${text//"$old\""/"$new\""}"; text="${text//"$old'"/"$new'"}"
+        text="${text//"$old"$'\n'/"$new"$'\n'}"
+        [ "$old" = /HERMITCRAB-HOME ] && text="${text//"$old"/"$new"}"
+        printf '%s' "$text" > "$dst$rel.hc-tmp" && chmod --reference="$f" "$dst$rel.hc-tmp" && \
+            touch -r "$f" "$dst$rel.hc-tmp" && mv -f "$dst$rel.hc-tmp" "$dst$rel" || \
+            { rm -f "$dst$rel.hc-tmp"; problem "$(_kp_short "$dst$rel"): could not update the path of your home folder"; }
+    done < <(find "$src" -type f -size -2048k -print0 | xargs -0 -r grep -lIZF -- "$old" 2>/dev/null)
+}
+
+# safe_restore SRC DST — file or folder. Folders are MERGED into what is there
+# (plain `cp -a dir existing-dir` would nest it: ~/.ssh/ssh), and folders that
+# exist keep their own permissions (a group-writable home breaks SSH logins).
+safe_restore() {
+    local src="${1%/}" dst="${2%/}" name
+    [ -e "$src" ] || [ -L "$src" ] || return 0
+    name=$(_kp_short "$dst")
+    _kp_keep_old "$src" "$dst"
+    if [ -d "$src" ] && [ ! -L "$src" ]; then
+        mkdir -p "$dst" || { problem "$name: could not create the folder"; return 0; }
+        _kp_copy "$name" _kp_merge "$src" "$dst" || return 0
+        _kp_fix_home "$src" "$dst"
+    else
+        mkdir -p "$(dirname "$dst")"
+        _kp_copy "$name" cp -a --remove-destination "$src" "$dst" || return 0
+        _kp_fix_home "$src" "$dst"
+    fi
+    success "Restored: $name"
+}
+safe_restore_dir() { [ -d "$1" ] && safe_restore "$1" "$2"; return 0; }
+
+# Merge a folder. `cp -a` would also give folders that already exist the
+# permissions of the copy, so those are put back afterwards.
+_kp_merge() {
+    local modes rc m d; modes=$(mktemp)
+    local -a keep=()
+    cp --help 2>/dev/null | grep -q -- --keep-directory-symlink && keep=(--keep-directory-symlink)
+    (cd "$1" && find . -type d -print0) | while IFS= read -r -d '' d; do
+        [ -d "$2/$d" ] && printf '%s %s\0' "$(stat -Lc %a "$2/$d")" "$d"
+    done > "$modes"
+    cp -a --remove-destination ${keep[@]+"${keep[@]}"} "$1/." "$2/"; rc=$?
+    while IFS= read -r -d '' m; do chmod "${m%% *}" "$2/${m#* }"; done < "$modes"
+    rm -f "$modes"
+    return $rc
+}
+
+# sudo_install_tree SRC DST — copy into a system folder. Everything new belongs
+# to root, and folders that exist stay as they are.
+# `sudo cp -a SRC/. /usr/share/` must not be used: it hands /usr/share itself
+# to whoever owns SRC.
+sudo_install_tree() {
+    sudo mkdir -p "$2" && sudo cp -rP --remove-destination --preserve=links,timestamps "$1/." "$2/"
+}
+
+# kp_drop_outside_links FOLDER — for packs made by someone else. A link that
+# leads out of the pack could make a later step write anywhere in your home.
+# Links to /usr/share (icon themes do that) are harmless.
+kp_drop_outside_links() {
+    local root l t n=0; root=$(realpath "$1")
+    while IFS= read -r -d '' l; do
+        t=$(readlink "$l")
+        case "$t" in
+            /*) t=$(realpath -m "$t") ;;
+            *)  t=$(realpath -ms "$(dirname "$(realpath -s "$l")")/$t") ;;
+        esac
+        case "$t" in "$root"/*|/usr/share/*) continue ;; esac
+        rm -f "$l"; n=$((n+1))
+        [ "$n" -le 5 ] && echo "      ${l#"$1"/} → $(readlink -m "$t")"
+    done < <(find "$1" -type l -print0)
+    [ "$n" -gt 0 ] && problem "$n link(s) in this pack led outside it and were left out"
+    return 0
+}
+
+# Can this folder hold a copy of a Linux home? FAT and exFAT (most USB sticks)
+# can't: no links, no permissions, no ":" in names.
+kp_keeps_files() {
+    local d ok=1
+    d=$(mktemp -d -p "$1" .hc-test-XXXXXX 2>/dev/null) || return 2
+    if ln -s x "$d/link" 2>/dev/null && : 2>/dev/null > "$d/a:b" && chmod 600 "$d/a:b" 2>/dev/null && \
+       [ "$(stat -c %a "$d/a:b" 2>/dev/null)" = 600 ]; then ok=0; fi
+    rm -rf "$d"
+    return $ok
+}
+kp_fstype() { findmnt -no FSTYPE -T "$1" 2>/dev/null | tail -1; }
+kp_free() { df -B1 --output=avail "$1" 2>/dev/null | tail -1 | tr -d ' '; }
+kp_gb() { awk -v b="${1:-0}" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
 
 # ── Qt version detection ──────────────────────────────────────────────────────
 # A theme can be Qt5 or Qt6 regardless of what the desktop runs. Getting this
@@ -621,19 +812,28 @@ scan_for_secrets() {
         done < <(find "$dir" -iname "$pat" 2>/dev/null)
     done
 
-    # Content-based scan on small text files
-    local CONTENT_RE='BEGIN (RSA |OPENSSH |DSA |EC |PGP )?PRIVATE KEY|api[_-]?key[[:space:]]*[=:]|Bearer [A-Za-z0-9._-]{20,}|password[[:space:]]*[=:][[:space:]]*[^[:space:]]{4,}|psk=|AWS_SECRET'
+    # Contents of EVERY text file, whatever its name: tokens end up in scripts,
+    # widgets and files without an extension. Values must look real (a digit in
+    # 16+ characters), or every weather widget with an "apiKey:" field would trip it.
+    local KEYS='BEGIN [A-Z ]*PRIVATE KEY|\bBearer [A-Za-z0-9._-]{20,}'
+    KEYS+='|\b(ghp|gho|ghs|ghu)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|\bglpat-[\w-]{18,}|\bxox[abprs]-[\w-]{10,}'
+    KEYS+='|\bAKIA[0-9A-Z]{16}\b|\bAIza[\w-]{35}|\bsk-[\w-]{20,}|\beyJhbGciOi[\w-]{10,}'
+    KEYS+='|(api[_-]?key|token|secret|access[_-]?key)["'"'"']?\s*[=:]\s*["'"'"']?(?=[\w-]*\d)[\w-]{16,}'
+    KEYS+='|(password|passwd|psk)\s*[=:]\s*["'"'"'](?!(password|passwd|passwort)["'"'"'])[^"'"'"'\s]{4,}["'"'"']'
+    # settings files don't use quotes; code does (password: field.text is fine there)
+    local PLAIN='^[^#;]*(password|passwd|psk|api[_-]?key|AWS_SECRET\w*)\s*[=:]\s*[^\s"'"'"']{4,}'
 
-    while IFS= read -r f; do
-        [ -f "$f" ] || continue
-        if grep -qiE "$CONTENT_RE" "$f" 2>/dev/null; then
-            error "SENSITIVE CONTENT: ${f#$dir/}"
-            found=1
-        fi
-    done < <(find "$dir" -type f -size -256k \
-                \( -name '*.conf' -o -name '*.ini' -o -name '*.json' \
-                   -o -name '*.txt' -o -name '*.sh' -o -name '*rc' \
-                   -o -name '*.yaml' -o -name '*.yml' -o -name '*.env' \) 2>/dev/null)
+    while IFS= read -r hit; do
+        [ -n "$hit" ] || continue
+        error "SENSITIVE CONTENT: ${hit#"$dir"/}"
+        found=1
+    done < <({
+        find "$dir" -type f -size -2048k ! -iname '*.svg' ! -iname '*.png' ! -iname '*.jpg' ! -iname '*.po' -print0 \
+            | xargs -0 -r grep -lIiP -e "$KEYS" --
+        find "$dir" -type f -size -2048k \( -name '*.conf' -o -name '*.ini' -o -name '*.txt' -o -name '*.sh' \
+            -o -name '*.fish' -o -name '*rc' -o -name '*.yaml' -o -name '*.yml' -o -name '*.toml' -o -name '*.env' \
+            -o -name '*.service' -o ! -name '*.*' \) -print0 | xargs -0 -r grep -lIiP -e "$PLAIN" --
+    } 2>/dev/null | sort -u)
 
     if [ "$found" -eq 0 ]; then
         success "Clean — nothing sensitive detected"
@@ -655,6 +855,7 @@ write_manifest() {
         else
             echo "HOST=$(hostname)"
             echo "USER=$USER"
+            echo "HOMEDIR=$HOME"
         fi
         echo "OS=$(grep PRETTY_NAME /etc/os-release | cut -d= -f2 | tr -d '\"')"
         echo "KERNEL=$(uname -r)"
@@ -888,25 +1089,29 @@ kp_make_archive() {
     local folder="$1" archive="$2" enc="$3"
     local -a tar_args=(-cz --exclude='*/.snapshots/*' --warning=no-file-changed
                        -C "$(dirname "$folder")" "$(basename "$folder")")
+    # tar notes the owner's name on every file; a pack for others must not
+    [ "${KP_TAR_OWNER:-}" = anonymous ] && tar_args=(--owner=user:1000 --group=user:1000 "${tar_args[@]}")
     if [ "$enc" != "yes" ]; then
-        tar -f "$archive" "${tar_args[@]}" 2>/dev/null
-        local rc=$?
+        local rc terr; terr=$(mktemp)
+        tar -f "$archive" "${tar_args[@]}" 2>"$terr"; rc=$?
+        grep -v "socket ignored" "$terr" | head -8 | sed 's/^/      /'; rm -f "$terr"
         # tar exits 1 for "file changed while reading" — the archive is still fine
-        [ $rc -le 1 ] && [ -s "$archive" ]
-        return
+        [ $rc -le 1 ] && [ -s "$archive" ] && return 0
+        rm -f "$archive"      # a half archive must never look like a backup
+        return 1
     fi
     command -v gpg >/dev/null || { error "gpg is not installed — cannot password-protect"; return 1; }
     local -a pass=()
     mapfile -t pass < <(_kp_gpg_pass)
     local errf; errf=$(mktemp)
-    tar -f - "${tar_args[@]}" 2>/dev/null | \
+    tar -f - "${tar_args[@]}" 2>"$errf.tar" | \
         gpg --yes --no-symkey-cache "${pass[@]}" --symmetric --cipher-algo AES256 \
             --s2k-digest-algo SHA512 --s2k-mode 3 --s2k-count 65011712 \
             --compress-algo none --output "$archive" 2>"$errf"
     local s=("${PIPESTATUS[@]}")
     # show real gpg problems, hide first-run keyring chatter
-    grep -v -E '^gpg: (keybox|directory|WARNING: unsafe)' "$errf" | sed 's/^/    /' >&2
-    rm -f "$errf"
+    grep -h -v -E '^gpg: (keybox|directory|WARNING: unsafe)|socket ignored' "$errf" "$errf.tar" | head -8 | sed 's/^/      /'
+    rm -f "$errf" "$errf.tar"
     if [ "${s[0]}" -le 1 ] && [ "${s[1]}" -eq 0 ] && [ -s "$archive" ]; then
         return 0
     fi
@@ -914,19 +1119,33 @@ kp_make_archive() {
     return 1
 }
 
-# kp_verify_archive <archive> — read every byte back (decrypting if needed)
+# kp_verify_archive <archive> <folder>
+# Reads the archive back (decrypting if needed) and compares EVERY file with
+# the folder: contents, links, and that nothing is missing.
 kp_verify_archive() {
-    local archive="$1"
-    case "$archive" in
-        *.gpg)
-            local -a pass=()
-            mapfile -t pass < <(_kp_gpg_pass)
-            gpg --quiet --no-symkey-cache "${pass[@]}" --decrypt "$archive" 2>/dev/null | tar -tzf - >/dev/null 2>&1
-            local s=("${PIPESTATUS[@]}")
-            [ "${s[0]}" -eq 0 ] && [ "${s[1]}" -eq 0 ]
-            ;;
-        *)  tar -tzf "$archive" >/dev/null 2>&1 ;;
-    esac
+    local archive="$1" folder="$2" t s base
+    t=$(mktemp -d); base=$(basename "$folder")
+    local -a cmp=(tar -dzv --quoting-style=literal -C "$(dirname "$folder")" -f -)
+    if [[ "$archive" == *.gpg ]]; then
+        local -a pass=(); mapfile -t pass < <(_kp_gpg_pass)
+        gpg --quiet --no-symkey-cache "${pass[@]}" --decrypt "$archive" 2>/dev/null | LC_ALL=C "${cmp[@]}" > "$t/got" 2>"$t/err"
+    else
+        cat "$archive" | LC_ALL=C "${cmp[@]}" > "$t/got" 2>"$t/err"
+    fi
+    s=("${PIPESTATUS[@]}")
+    # tar -v prints one line per entry plus one per difference
+    (cd "$(dirname "$folder")" && find "$base" -path '*/.snapshots/*' -prune -o \( -type d -printf '%p/\n' -o ! -type s -printf '%p\n' \)) \
+        | LC_ALL=C sort > "$t/want"
+    LC_ALL=C sort "$t/got" > "$t/got.sorted"
+    { LC_ALL=C comm -23 "$t/want" "$t/got.sorted" | sed 's/$/  (missing from the archive)/'
+      LC_ALL=C comm -13 "$t/want" "$t/got.sorted" | grep -vE ': (Mod time|Uid|Gid|Mode) differs$'
+      grep -v ': \(Mod time\|Uid\|Gid\|Mode\) differs$' "$t/err"
+    } | head -8 > "$t/bad"
+    local rc=0
+    [ "${s[0]}" -eq 0 ] && [ "${s[1]}" -le 1 ] && [ ! -s "$t/bad" ] && [ -s "$t/got" ] || rc=1
+    [ $rc -ne 0 ] && sed 's/^/      /' "$t/bad"
+    rm -rf "$t"
+    return $rc
 }
 
 # kp_extract_archive <archive> <into-dir>
@@ -950,7 +1169,7 @@ kp_extract_archive() {
             rm -f "$errf"
             [ "${s[1]}" -eq 0 ]
             ;;
-        *)  tar -xzf "$archive" -C "$into" ;;
+        *)  tar -xzf "$archive" -C "$into" || return 1 ;;   # tar's own 2 would mean "wrong password"
     esac
 }
 
@@ -976,3 +1195,95 @@ kp_ask_new_password() {
     export KP_PASSPHRASE_FILE="$KP_OWN_PASSFILE"
 }
 kp_forget_password() { [ -n "$KP_OWN_PASSFILE" ] && rm -f "$KP_OWN_PASSFILE"; KP_OWN_PASSFILE=""; }
+
+# ── What a full backup takes from the home folder ─────────────────────────────
+# Firefox and Zen moved to ~/.config on newer installs; both places can exist.
+kp_browser_dirs() {
+    printf '%s\n' "zen:$HOME/.zen" "firefox:$HOME/.mozilla/firefox" "librewolf:$HOME/.librewolf" \
+        "zen-config:$HOME/.config/zen" "firefox-config:$HOME/.config/mozilla/firefox" \
+        "librewolf-config:$HOME/.config/librewolf/librewolf"
+}
+
+# kp_default_includes — settings and data folders no other section handles.
+# Mirrors the app's default ticks (hermitcrab/scanner.py); tests/ compares both.
+kp_default_includes() {
+    local p n size
+    for p in "$HOME"/.config/* "$HOME"/.config/.[!.]* "$HOME"/.local/share/* "$HOME"/.local/share/.[!.]* \
+             "$HOME/.local/state" "$HOME"/.[!.]* ; do
+        [ -e "$p" ] || [ -L "$p" ] || continue
+        n="${p##*/}"
+        case "$p" in
+            "$HOME/.config/"*) case "$n" in
+                plasmarc|plasma-org.kde.plasma.desktop-appletsrc|plasmashellrc|kwinrc|kwinrulesrc|kdeglobals|\
+                kcminputrc|kglobalshortcutsrc|kscreenlockerrc|ksmserverrc|ksplashrc|breezerc|kxkbrc|khotkeysrc|\
+                kded5rc|kded6rc|dolphinrc|konsolerc|spectaclerc|krunnerrc|kwalletrc|kwallet5rc|mimeapps.list|kiorc|\
+                powerdevilrc|kactivitymanagerdrc|plasmanotifyrc|systemsettingsrc|kfontinstuirc|gtkrc|gtkrc-2.0|\
+                plasma-workspace|kde.org|systemsettings|kdeconnect|autostart|kglobalaccel|kdedefaults|menus|\
+                Kvantum|gtk-3.0|gtk-4.0|fontconfig|systemd|environment.d|user-dirs.dirs|\
+                BraveSoftware|zen|mozilla|librewolf|pulse|session|QtProject.conf) continue ;; esac ;;
+            "$HOME/.local/state") ;;
+            "$HOME/.local/share/"*) case "$n" in
+                konsole|kxmlgui5|kservices5|kwalletd|plasma|color-schemes|aurorae|kwin|kstyle|Kvantum|icons|fonts|\
+                themes|wallpapers|sddm|mime|applications|Trash|recently-used.xbel|baloo|kactivitymanagerd|\
+                RecentDocuments|gvfs-metadata|flatpak) continue ;; esac ;;
+            *) case "$n" in
+                .config|.local|.cache|.ssh|.gnupg|.mozilla|.zen|.librewolf|.icons|.themes|.fonts|.snapshots|\
+                .Trash|.Trash-*|.dbus|.gtkrc-2.0|.bashrc|.bash_profile|.bash_aliases|.bash_logout|.zshrc|.zprofile|\
+                .zshenv|.zlogin|.profile|.inputrc|.gitconfig|.gitignore_global|.tmux.conf|.vimrc|.editorconfig|\
+                .Xresources|.xinitrc|.Xauthority|.ICEauthority|.xsession-errors*|.hermitcrab-*|.kde-restore-*|\
+                .cargo|.rustup|.npm|.gradle|.m2|.wine|.nv|.pyenv|.nvm|.bun|.deno|.conda|.android|.ollama|\
+                .docker|.java|.dotnet|.nuget|.vscode-server|.lmstudio)
+                    if [ -d "$p" ]; then case "$n" in
+                        .cargo|.rustup|.npm|.gradle|.m2|.wine|.nv|.pyenv|.nvm|.bun|.deno|.conda|.android|.ollama|.docker|.java|.dotnet|.nuget|.vscode-server|.lmstudio)
+                            size=$(du -sbx "$p" 2>/dev/null | cut -f1)
+                            [ "${size:-0}" -le 524288000 ] && printf '%s\n' "$p" && continue
+                            warn "Left out (over 500 MB, usually re-downloadable): ~/$n" >&2 ;; esac; fi
+                    continue ;; esac ;;
+        esac
+        if [ -d "$p" ] && [ ! -L "$p" ]; then
+            size=$(du -sbx "$p" 2>/dev/null | cut -f1)
+            if [ "${size:-0}" -gt 10737418240 ]; then
+                warn "Left out ($(kp_gb "$size")): $(_kp_short "$p"). Use the app to include it." >&2
+                continue
+            fi
+        fi
+        printf '%s\n' "$p"
+    done
+    for p in "$HOME/.local/share/plasma"/*; do
+        case "${p##*/}" in desktoptheme|look-and-feel|plasmoids) ;; *) [ -e "$p" ] && printf '%s\n' "$p" ;; esac
+    done
+    find "$HOME/.local/share/applications" -maxdepth 1 -name '*.desktop' 2>/dev/null | while IFS= read -r p; do
+        kp_own_launcher "$p" && printf '%s\n' "$p"
+    done
+}
+
+# A menu entry you made yourself. Steam, Wine, web apps, Flatpaks and
+# AppImages write their own again, and those would only leave dead entries.
+kp_own_launcher() {
+    ! grep -qE '^Exec=.*(steam://|wine|flatpak run|--app-id=|\.[Aa]pp[Ii]mage)|^X-(CachyOS-PI|AppImage|Flatpak)|^X-KDE-AutostartCondition' "$1" 2>/dev/null \
+        && grep -q '^Exec=' "$1" 2>/dev/null
+}
+
+# kp_wallpaper_path VALUE — the real path behind an Image= entry
+kp_wallpaper_path() {
+    local f="${1#file://}"
+    if [ ! -e "$f" ] && [[ "$f" == *%[0-9A-Fa-f][0-9A-Fa-f]* ]]; then
+        f=$(printf '%b' "$(printf '%s' "$f" | sed -E 's/\\/\\\\/g; s/%([0-9A-Fa-f]{2})/\\x\1/g')")
+    fi
+    printf '%s' "$f"
+}
+
+# kp_anonymize FOLDER — take your home path and user name out of a theme pack.
+# The restore puts the other person's home folder in the same places.
+kp_anonymize() {
+    local f text n=0
+    while IFS= read -r -d '' f; do
+        text=$(cat "$f"; printf x); text="${text%x}"
+        text="${text//"$HOME/"/"/HERMITCRAB-HOME/"}"
+        text="${text//"$HOME"/"/HERMITCRAB-HOME"}"
+        text="${text//"/run/media/$USER/"//run/media/user/}"
+        printf '%s' "$text" > "$f.hc-tmp" && chmod --reference="$f" "$f.hc-tmp" && mv -f "$f.hc-tmp" "$f" && n=$((n+1))
+    done < <(find "$1" -type f -print0 | xargs -0 -r grep -lIZF -e "$HOME" -e "/run/media/$USER/" -- 2>/dev/null)
+    [ "$n" -gt 0 ] && success "Your home folder's path was taken out of $n file(s)"
+    return 0
+}

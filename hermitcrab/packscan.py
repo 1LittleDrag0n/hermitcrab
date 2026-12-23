@@ -36,6 +36,36 @@ def read_manifest(pack: Path) -> dict[str, str]:
     return out
 
 
+def _gpu_vendors() -> set[str]:
+    out = set()
+    for d in Path("/sys/bus/pci/devices").glob("*"):
+        try:
+            if (d / "class").read_text().startswith("0x03"):       # display controller
+                out.add((d / "vendor").read_text().strip())
+        except OSError:
+            pass
+    return out
+
+
+def wrong_hardware(pkg: str, gpus: set[str] | None = None, cpu: str | None = None) -> str:
+    """Why a driver from the old PC doesn't belong on this one ("" = fine).
+    Only says so when this PC's hardware is known."""
+    if "nvidia" in pkg:
+        gpus = _gpu_vendors() if gpus is None else gpus
+        if gpus and "0x10de" not in gpus:
+            return "for an NVIDIA graphics card, this PC has none"
+    if pkg in ("intel-ucode", "amd-ucode"):
+        if cpu is None:
+            try:
+                cpu = Path("/proc/cpuinfo").read_text()
+            except OSError:
+                cpu = ""
+        if ("GenuineIntel" in cpu and pkg == "amd-ucode") or \
+                ("AuthenticAMD" in cpu and pkg == "intel-ucode"):
+            return "for another brand of processor"
+    return ""
+
+
 class PackScanner:
     def __init__(self, pack_dir: str, progress: Progress | None = None):
         self.pack = Path(pack_dir)
@@ -152,7 +182,7 @@ class PackScanner:
         # ── apps (migrate) ───────────────────────────────────────────────────
         g = self._group(roots, "App settings & data")
         extra = P / "apps/extra/home"
-        for top in [".config", ".local/share", ".cache", ".var/app"]:
+        for top in [".config", ".local/share", ".local/state", ".cache", ".var/app"]:
             d = extra / top
             for p in _ls(d):
                 self._leaf(g, p, f"~/{top}/{p.name}", default=top != ".cache")
@@ -217,8 +247,9 @@ class PackScanner:
                 sg = g.add(Item(id=f"group:ppkgs:{base.name}/{fname}", label=label,
                                 note=f"{len(names)} packages"))
                 for n in names:
+                    why = wrong_hardware(n) if kind == PACKAGE else ""
                     sg.add(Item(id=f"pkg:{n}", label=n, kind=kind, packages=[n],
-                                note=f"{base.name}/{fname}"))
+                                default=not why, note=why or f"{base.name}/{fname}"))
 
         # drop empty groups (recursively)
         def prune(it: Item) -> bool:
@@ -242,6 +273,23 @@ class PackScanner:
                                 "installer. Install that first — details in "
                                 f"{name} inside the pack.")
                 break
+        if not man:
+            raise RuntimeError("This isn't a HermitCrab backup or theme pack (no MANIFEST inside)")
+        if man.get("FORMAT") == "2" and man.get("COMPLETE") != "yes":
+            warnings.append("This backup was interrupted while it was being made. "
+                            "Some things may be missing.")
+        if mode == "migrate" and man.get("LINKS", "").isdigit():
+            gone = int(man["LINKS"]) - sum(os.path.islink(os.path.join(d, n))
+                                           for d, ds, fs in os.walk(P) for n in ds + fs)
+            if gone > 0:
+                warnings.append(f"{gone} link(s) in the backup were not recreated by this system's "
+                                "tar and will be missing after the restore.")
+        try:
+            lines = (P / "PROBLEMS.txt").read_text(errors="replace").splitlines()
+            warnings.append("When this backup was made, these could not be included: "
+                            + "; ".join(lines[:6]) + ("…" if len(lines) > 6 else ""))
+        except OSError:
+            pass
         if mode == "migrate":
             warnings.append("This is a full personal backup: it can contain WiFi passwords, "
                             "SSH/GPG keys and browser data. Only restore it on your own machine.")
