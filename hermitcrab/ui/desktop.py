@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 from .. import APP_ID, APP_NAME
+from ..sysinfo import system_env
 
 DATA = Path.home() / ".local/share"
 APPS = DATA / "applications"
@@ -68,9 +69,9 @@ StartupWMClass=hermitcrab
 """)
     DESKTOP.chmod(0o755)
     if shutil.which("update-desktop-database"):
-        subprocess.run(["update-desktop-database", str(APPS)], capture_output=True)
+        subprocess.run(["update-desktop-database", str(APPS)], capture_output=True, env=system_env())
     if shutil.which("kbuildsycoca6"):
-        subprocess.run(["kbuildsycoca6"], capture_output=True)
+        subprocess.run(["kbuildsycoca6"], capture_output=True, env=system_env())
     return f"{APP_NAME} added to your application menu."
 
 
@@ -81,5 +82,5 @@ def uninstall() -> str:
         except FileNotFoundError:
             pass
     if shutil.which("update-desktop-database"):
-        subprocess.run(["update-desktop-database", str(APPS)], capture_output=True)
+        subprocess.run(["update-desktop-database", str(APPS)], capture_output=True, env=system_env())
     return f"{APP_NAME} removed from your application menu."

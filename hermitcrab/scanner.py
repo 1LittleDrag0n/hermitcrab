@@ -15,7 +15,7 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
-from . import appmap, sysinfo
+from . import appmap, hcsystem, sysinfo
 from .model import (COVERED, EXTRA, FLATPAK, GROUP, PACKAGE, VIRTUAL, Item,
                     ScanResult)
 
@@ -132,6 +132,7 @@ class Scanner:
         self.claimed: set[str] = set()     # paths already shown somewhere
         self.owners: dict[str, str] = {}
         self.have_pacman = bool(shutil.which("pacman"))
+        self.tweaks: list[hcsystem.Tweak] = []
 
     # ── helpers ──────────────────────────────────────────────────────────────
     def _path_item(self, parent: Item, path: str | Path, label: str | None = None,
@@ -194,10 +195,12 @@ class Scanner:
                       ("Customization tools", self._scan_rice)]
         else:
             steps += [("Installed apps", self._scan_apps),
+                      ("AppImages", self._scan_appimages),
                       ("Shell & dotfiles", self._scan_dotfiles),
                       ("Browsers", self._scan_browsers),
                       ("Network & keys", self._scan_private),
                       ("System", self._scan_system),
+                      ("System tweaks", self._scan_tweaks),
                       ("Other folders", self._scan_leftovers)]
 
         for i, (name, fn) in enumerate(steps):
@@ -212,7 +215,7 @@ class Scanner:
         self._fill_sizes(roots)
         self.progress("Done", 100)
         return ScanResult(mode=self.mode, roots=roots, warnings=self.warnings,
-                          info={"plasma": sysinfo.plasma_version()})
+                          info={"plasma": sysinfo.plasma_version(), "tweaks": self.tweaks})
 
     # ── Plasma ───────────────────────────────────────────────────────────────
     def _scan_plasma_settings(self, root: Item) -> None:
@@ -433,6 +436,48 @@ class Scanner:
             label = "Cache" if is_cache else ("Settings" if "/.config/" in d else "Data")
             self._extra_folder(app, d, label, default=not is_cache, note=_short(d))
 
+    @staticmethod
+    def _app_candidates() -> dict[str, list[Path]]:
+        """Folders an app could own."""
+        skip_cfg = set(PLASMA_CONFIG_FILES) | set(PLASMA_CONFIG_DIRS) | appmap.SKIP_CONFIG | {
+            "Kvantum", "gtk-3.0", "gtk-4.0", "fontconfig", "systemd", "environment.d",
+            "user-dirs.dirs", "user-dirs.locale", "spicetify"}
+        return {
+            "config": [p for p in _ls(HOME / ".config") if p.name not in skip_cfg],
+            "share": [p for p in _ls(HOME / ".local/share")
+                      if p.name not in appmap.SKIP_LOCAL_SHARE],
+            "cache": _ls(HOME / ".cache"),
+        }
+
+    def _scan_appimages(self, root: Item) -> None:
+        """Only the folders Shelly and the CachyOS Package Installer use."""
+        candidates = None
+        came_from = {"shelly": "installed with Shelly",
+                     "installer": "installed with CachyOS Package Installer"}
+        for a in hcsystem.list_appimages():
+            candidates = candidates or self._app_candidates()
+            app = root.add(Item(id=f"group:appimage:{a.path}", label=a.name,
+                                note=came_from.get(a.origin, "")))
+            self._path_item(app, a.path, "AppImage" + (" and menu entry" if a.launchers else ""),
+                            note=_short(a.path))
+            tokens = self._app_tokens(Path(a.path).stem, [self._parse_desktop(l)
+                                                          for l in a.launchers]) | {_norm(a.name)}
+            tokens = {t for t in tokens if len(t) >= 3}
+            self._add_app_dirs(app, self._app_dirs(Path(a.path).stem, tokens, candidates))
+
+    def _scan_tweaks(self, root: Item) -> None:
+        """Changes made to the system itself. Written down, never applied."""
+        self.tweaks = hcsystem.list_tweaks()
+        root.note = "only written down: a restore shows them and changes nothing"
+        groups: dict[str, Item] = {}
+        for t in self.tweaks:
+            g = groups.get(t.category)
+            if g is None:
+                g = groups[t.category] = root.add(Item(id=f"group:tweaks:{t.category}",
+                                                       label=t.category))
+            g.add(Item(id=f"tweak:{t.path}", label=t.label, kind=VIRTUAL,
+                       paths=[hcsystem.TOKEN + t.path], note=t.what))
+
     def _scan_apps(self, root: Item) -> None:
         explicit = sysinfo.pacman_list("e")
         foreign = set(sysinfo.pacman_list("m"))
@@ -448,16 +493,7 @@ class Scanner:
                 continue
             desktops_by_pkg.setdefault(owner, []).append(d)
 
-        # Folders an app could own
-        skip_cfg = set(PLASMA_CONFIG_FILES) | set(PLASMA_CONFIG_DIRS) | appmap.SKIP_CONFIG | {
-            "Kvantum", "gtk-3.0", "gtk-4.0", "fontconfig", "systemd", "environment.d",
-            "user-dirs.dirs", "user-dirs.locale", "spicetify"}
-        candidates = {
-            "config": [p for p in _ls(HOME / ".config") if p.name not in skip_cfg],
-            "share": [p for p in _ls(HOME / ".local/share")
-                      if p.name not in appmap.SKIP_LOCAL_SHARE],
-            "cache": _ls(HOME / ".cache"),
-        }
+        candidates = self._app_candidates()
         browser_dirs = {_h(b) for b in appmap.BROWSER_DIRS}
         self.claimed.update(browser_dirs)
 

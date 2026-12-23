@@ -16,6 +16,8 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .hcsystem import TOKEN
+from .sysinfo import system_env
 from .model import COVERED, EXTRA, FLATPAK, PACK, PACKAGE, VIRTUAL, Item, ScanResult
 
 
@@ -91,6 +93,7 @@ SECTION_PROMPTS = [
     (r"Restore Spicetify", ["spicetify"]),
     (r"Restore app configs and shell dotfiles", ["apps/config", "apps/home", "apps/local"]),
     (r"Restore app data", ["apps/extra"]),
+    (r"Restore AppImages", ["apps/appimages/apps"]),
     (r"Restore browser profiles", ["browsers"]),
     (r"Restore WiFi/VPN", ["network/nm-connections"]),
     (r"Restore power config", ["network/tlp.conf", "network/auto-cpufreq.conf"]),
@@ -122,6 +125,7 @@ def restore_answers(result: ScanResult, checked: dict[str, bool], pack: Path,
         (r"Install 'yay' now", "y"),
         (r"Install SDDM and switch|Switch the login manager to SDDM", yn(switch_sddm)),
         (r"Install them now|Install layer-shell|from AUR\?", "y"),
+        (r"Install fuse2", "y"),
         (r"Enable and start", "y"),
         (r"Understood, continue|^Continue\?$", "y"),
         (r"Apply global theme", "y"),
@@ -160,7 +164,7 @@ def make_askpass(runtime: Path) -> str:
 
 
 def _base_env(runtime: Path) -> dict[str, str]:
-    env = dict(os.environ)
+    env = system_env()
     env.update({
         "KP_GUI": "1",
         "KP_NONINTERACTIVE": "1",
@@ -252,9 +256,9 @@ def _decrypt_extract(src: Path, work: Path, password: str) -> None:
         gpg = subprocess.Popen(
             ["gpg", "--batch", "--quiet", "--no-symkey-cache", "--pinentry-mode", "loopback",
              "--passphrase-fd", "0", "--decrypt", str(src)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=ge)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=ge, env=system_env())
         tar = subprocess.Popen(["tar", "-xzf", "-", "-C", str(work)],
-                               stdin=gpg.stdout, stderr=te)
+                               stdin=gpg.stdout, stderr=te, env=system_env())
         gpg.stdout.close()                 # tar owns the read end now
         try:
             gpg.stdin.write((password + "\n").encode())
@@ -301,7 +305,7 @@ def prepare_pack(source: str, progress=lambda m: None,
     elif src.is_file():
         progress("Extracting the archive…")
         r = subprocess.run(["tar", "-xzf", str(src), "-C", str(work)],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=system_env())
         if r.returncode != 0:
             shutil.rmtree(work, ignore_errors=True)
             raise RuntimeError(f"Could not extract: {r.stderr.strip()[:300]}")
@@ -315,11 +319,11 @@ def prepare_pack(source: str, progress=lambda m: None,
         raise RuntimeError(f"Not found: {src}")
     progress("Preparing a working copy…")
     dst = work / src.name
-    r = subprocess.run(["cp", "-al", str(src), str(dst)], capture_output=True, text=True)
+    r = subprocess.run(["cp", "-al", str(src), str(dst)], capture_output=True, text=True, env=system_env())
     if r.returncode != 0:
         shutil.rmtree(dst, ignore_errors=True)
         progress("Different drive — making a full copy (this can take a while)…")
-        r = subprocess.run(["cp", "-a", str(src), str(dst)], capture_output=True, text=True)
+        r = subprocess.run(["cp", "-a", str(src), str(dst)], capture_output=True, text=True, env=system_env())
         if r.returncode != 0:
             shutil.rmtree(work, ignore_errors=True)
             raise RuntimeError(f"Could not copy the pack: {r.stderr.strip()[:300]}")
@@ -368,7 +372,10 @@ def dry_run_text(result: ScanResult, checked: dict[str, bool], extra: str = "",
                  base: Path | None = None) -> str:
     sel = compute_selection(result, checked)
     home = str(Path.home())
-    sh = lambda p: "~" + p[len(home):] if p.startswith(home) else p
+    def sh(p: str) -> str:
+        if p.startswith(TOKEN):
+            return "system tweak: " + p[len(TOKEN):]
+        return "~" + p[len(home):] if p.startswith(home) else p
     out = [f"Mode: {result.mode}", f"Selected: {sel.ticked_count} items"]
     if extra:
         out.append(extra)

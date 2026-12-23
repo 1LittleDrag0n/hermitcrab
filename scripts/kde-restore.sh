@@ -14,6 +14,8 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=kde-lib.sh
 source "$SCRIPT_DIR/kde-lib.sh" || { echo "kde-lib.sh not found next to this script"; exit 1; }
+# shellcheck source=hc-system.sh
+source "$SCRIPT_DIR/hc-system.sh" || { echo "hc-system.sh not found next to this script"; exit 1; }
 
 SRC="${1:-}"
 if [ -z "$SRC" ]; then
@@ -762,6 +764,11 @@ if [ "$TYPE" = "migrate" ]; then
             warn "Some app data could not be restored"
     fi
 
+    # After the app data, so Shelly's restored settings can be brought in line
+    if [ -d "$IN/apps/appimages/apps" ] && ask "Restore AppImages?"; then
+        hc_restore_appimages "$IN/apps/appimages"
+    fi
+
     header "Step 12 · Browsers"
     if [ -d "$IN/browsers" ] && ask "Restore browser profiles?"; then
         B="$IN/browsers"
@@ -973,6 +980,9 @@ kbuildsycoca6 --noincremental &>/dev/null || kbuildsycoca5 --noincremental &>/de
 update-desktop-database "$HOME/.local/share/applications" &>/dev/null
 fc-cache -f &>/dev/null
 
+# System tweaks are only ever SHOWN. Keep the report before the pack goes away.
+[ "$TYPE" = "migrate" ] && hc_keep_tweaks "$IN/system-tweaks"
+
 $CLEANUP && rm -rf "$TMP"
 
 echo ""
@@ -991,3 +1001,5 @@ fi
 echo ""
 echo -e "  Log: ${CYAN}$LOG${NC}"
 echo ""
+
+hc_print_tweaks

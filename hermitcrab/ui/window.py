@@ -19,10 +19,11 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
                                QSizePolicy, QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
-from .. import APP_ID, APP_NAME, __version__, job, sysinfo
+from .. import APP_ID, APP_NAME, __version__, hcsystem, job, sysinfo
 from ..model import ScanResult, human_size
 from . import desktop, theme
 from .tree import SORT_NAME, SORT_ORIGINAL, SORT_SIZE, SelectionTree
+from .tweaks import TweaksDialog
 
 CONFIG_DIR = Path.home() / ".config/hermitcrab"
 PRESET_DIR = CONFIG_DIR / "presets"
@@ -163,6 +164,7 @@ class MainWindow(QMainWindow):
         self.current_job: job.Job | None = None
         self.out_dir: str = ""
         self.archive_path: str = ""
+        self.tweaks_dir: str = ""
         self._buf = ""
         self._headers_total = 1
         self._headers_seen = 0
@@ -429,6 +431,11 @@ class MainWindow(QMainWindow):
             b = QPushButton(text)
             b.clicked.connect(fn)
             tools.addWidget(b)
+        self.btn_tweaks = QPushButton(QIcon.fromTheme("document-preview"), "View system tweaks…")
+        self.btn_tweaks.setToolTip("See each system setting you changed. They are written down in "
+                                   "the backup, and a restore never applies them.")
+        self.btn_tweaks.clicked.connect(self._view_tweaks)
+        tools.addWidget(self.btn_tweaks)
         lay.addLayout(tools)
 
         self.tree = SelectionTree()
@@ -556,6 +563,20 @@ class MainWindow(QMainWindow):
             e.clear()
         self.pw_show.setChecked(False)
 
+    def _view_tweaks(self) -> None:
+        if self.result.mode == "restore":
+            folder = str(self.pack_dir / "system-tweaks")
+            TweaksDialog(hcsystem.load_report(folder, compare=True), folder, self).exec()
+        else:
+            TweaksDialog(self.result.info.get("tweaks", []), None, self).exec()
+
+    def _show_restored_tweaks(self) -> None:
+        """At the end of a restore: what the old PC had. Nothing is applied."""
+        tweaks = hcsystem.load_report(self.tweaks_dir, compare=True) if self.tweaks_dir else []
+        if tweaks:
+            self.tweaks_dlg = TweaksDialog(tweaks, self.tweaks_dir, self)
+            self.tweaks_dlg.open()
+
     def _sync_sort_box(self, mode: str) -> None:
         i = self.sort_box.findData(mode)
         if i >= 0 and i != self.sort_box.currentIndex():
@@ -590,6 +611,9 @@ class MainWindow(QMainWindow):
             self.opt_lock.setChecked(False)
             self.opt_delete.setChecked(False)
             self._clear_passwords()
+        self.btn_tweaks.setVisible(
+            bool(r.info.get("tweaks")) or (r.mode == "restore" and self.pack_dir is not None and
+                                           (self.pack_dir / "system-tweaks/tweaks.tsv").is_file()))
         if r.warnings:
             self.review_banner.show_kind("warn", "<br><br>".join(html.escape(w) for w in r.warnings))
         else:
@@ -744,11 +768,15 @@ class MainWindow(QMainWindow):
         self.btn_open = QPushButton(QIcon.fromTheme("folder-open"), "Open folder")
         self.btn_open.clicked.connect(lambda: QDesktopServices.openUrl(
             QUrl.fromLocalFile(self._result_folder())))
+        self.btn_old_tweaks = QPushButton(QIcon.fromTheme("document-preview"),
+                                          "System tweaks from the old PC…")
+        self.btn_old_tweaks.clicked.connect(self._show_restored_tweaks)
         self.btn_savelog = QPushButton(QIcon.fromTheme("document-save"), "Save log")
         self.btn_savelog.clicked.connect(self._save_log)
         self.btn_home = QPushButton(QIcon.fromTheme("go-home"), "Start over")
         self.btn_home.clicked.connect(lambda: self.stack.setCurrentWidget(self.page_mode))
-        for b in (self.btn_cancel, self.btn_open, self.btn_savelog, self.btn_home):
+        for b in (self.btn_cancel, self.btn_open, self.btn_old_tweaks, self.btn_savelog,
+                  self.btn_home):
             row.addWidget(b)
         lay.addLayout(row)
         return w
@@ -758,6 +786,7 @@ class MainWindow(QMainWindow):
         self.run_banner.hide()
         self.out_dir = ""
         self.archive_path = ""
+        self.tweaks_dir = ""
         self._buf = ""
         self.run_title.setText(f"{j.title} in progress…")
         self.run_step.setText(" · ".join(j.summary))
@@ -770,6 +799,7 @@ class MainWindow(QMainWindow):
         self.run_bar.setRange(0, self._headers_total)
         self.run_bar.setValue(0)
         for b, vis in [(self.btn_cancel, True), (self.btn_open, False),
+                       (self.btn_old_tweaks, False),
                        (self.btn_savelog, False), (self.btn_home, False)]:
             b.setVisible(vis)
         self.stack.setCurrentWidget(self.page_run)
@@ -810,6 +840,9 @@ class MainWindow(QMainWindow):
         am = re.match(r"^\s*Archive\s*:\s*(\S.*?)(\s+\(.*\))?$", line)
         if am and os.path.isabs(am.group(1)):
             self.archive_path = am.group(1)
+        tm = re.match(r"^\s*System tweaks report\s*:\s*(/.*)$", line)
+        if tm:
+            self.tweaks_dir = tm.group(1).strip()
         colour = None
         if s.startswith("[OK]"):
             colour = "#2e8b57"
@@ -875,6 +908,9 @@ class MainWindow(QMainWindow):
                 if "Backup folder deleted" in text:
                     msg += "<br>The archive was checked first, then the folder was deleted — "
                     msg += "the backup is now one single file."
+            if self.tweaks_dir:
+                msg += ("<br>Your old PC had some system tweaks too. <b>None were applied.</b> "
+                        "They are listed so you can add the ones you need by hand.")
             deps = self._theme_deps()
             if deps:
                 msg += f"<br><br>Your friends will need {deps}."
@@ -884,10 +920,13 @@ class MainWindow(QMainWindow):
                                       f"(exit code {code}). The log below shows where.")
         self.run_title.setText(f"{j.title} {'done' if ok else 'stopped'}")
         for b, vis in [(self.btn_cancel, False), (self.btn_open, j.title != "Restore"),
+                       (self.btn_old_tweaks, bool(self.tweaks_dir)),
                        (self.btn_savelog, True), (self.btn_home, True)]:
             b.setVisible(vis)
         self._run_cleanup(j)
         self.proc = None
+        if ok and self.tweaks_dir:
+            QTimer.singleShot(0, self._show_restored_tweaks)
 
     def _run_cleanup(self, j: job.Job | None) -> None:
         for p in (j.cleanup if j else []):

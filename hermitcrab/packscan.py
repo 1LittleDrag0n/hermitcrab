@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Callable
 
-from . import sysinfo
+from . import hcsystem, sysinfo
 from .model import PACK, PACKAGE, FLATPAK, Item, ScanResult
 
 Progress = Callable[[str, int], None]
@@ -161,6 +161,11 @@ class PackScanner:
                 self._leaf(g, p, f"~/{p.name}")
         self._children(g, P / "apps/config")
 
+        g = self._group(roots, "AppImages")
+        for d in _ls(P / "apps/appimages/apps"):
+            name = sysinfo.read_ini_value(d / "info", "NAME") or d.name
+            self._leaf(g, d, name, note="with menu entry" if _ls(d / "launchers") else "")
+
         g = self._group(roots, "Shell & dotfiles")
         self._children(g, P / "apps/home")
         self._leaf(g, P / "apps/local/bin", "Scripts (~/.local/bin)")
@@ -188,6 +193,10 @@ class PackScanner:
         self._leaf(g, P / "misc/environment.d", "Environment variables")
         self._leaf(g, P / "misc/crontab.txt", "Scheduled jobs (crontab)")
         self._leaf(g, P / "misc/user-dirs.dirs", "Folder locations")
+        tweaks = hcsystem.load_report(P / "system-tweaks")
+        if tweaks:
+            self._leaf(g, P / "system-tweaks", f"System tweaks report ({len(tweaks)})",
+                       note="shown at the end, never applied")
 
         # ── packages ─────────────────────────────────────────────────────────
         self.progress("Reading package lists…", 50)

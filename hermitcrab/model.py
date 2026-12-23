@@ -8,7 +8,8 @@ or ticked leaf is translated for the backend scripts depends on its ``kind``:
     extra     the script only copies it if asked      tick   -> include path
     package   pacman / AUR package                    untick -> exclude package
     flatpak   Flatpak app id                          untick -> exclude package
-    virtual   non-path thing (@gpg, @crontab)         untick -> exclude token
+    virtual   non-path thing (@gpg, @crontab), or a   untick -> exclude token
+              system tweak that is only written down
     pack      a path inside a pack being restored     untick -> pruned before restore
     group     container only
 """
@@ -59,7 +60,7 @@ class Item:
     @property
     def location(self) -> str:
         if self.paths:
-            return self.paths[0]
+            return self.paths[0].removeprefix("@tweak:")
         if self.packages:
             return ", ".join(self.packages[:3]) + ("…" if len(self.packages) > 3 else "")
         return ""

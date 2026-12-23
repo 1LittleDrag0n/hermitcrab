@@ -15,6 +15,8 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=kde-lib.sh
 source "$SCRIPT_DIR/kde-lib.sh" || { echo "kde-lib.sh not found next to this script"; exit 1; }
+# shellcheck source=hc-system.sh
+source "$SCRIPT_DIR/hc-system.sh" || { echo "hc-system.sh not found next to this script"; exit 1; }
 
 trap cleanup_owner_cache EXIT
 
@@ -461,6 +463,8 @@ done
 
 # User scripts a rice depends on (custom hyprctl wrappers, toggles, etc.)
 if [ -d "$HOME/.local/bin" ]; then
+    # Shelly keeps AppImages in here. They are apps, not part of a theme.
+    while IFS=$'\t' read -r ai _; do KP_EXCLUDES+=("$ai"); done < <(hc_list_appimages)
     kp_cp_contents "$HOME/.local/bin" "$EX/bin" 2>/dev/null && \
         success "extras: ~/.local/bin ($(ls -1 "$HOME/.local/bin" 2>/dev/null | wc -l) scripts)"
 fi
@@ -831,7 +835,7 @@ if scan_for_secrets "$OUT"; then
     echo -e "  Archive : ${CYAN}$ARCHIVE${NC}  ($(du -sh "$ARCHIVE" 2>/dev/null | cut -f1))"
     echo ""
     echo    "  Send the .tar.gz to your friends — they open it with HermitCrab → Restore."
-    echo    "  (Without HermitCrab: kde-restore.sh + kde-lib.sh from the same repo.)"
+    echo    "  (Without HermitCrab: the whole scripts folder from the same repo.)"
     echo ""
 else
     echo ""

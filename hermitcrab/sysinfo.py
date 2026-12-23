@@ -6,10 +6,34 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ENV_C = {**os.environ, "LC_ALL": "C"}
+
+def system_env(**extra: str) -> dict[str, str]:
+    """Environment for programs that belong to the system.
+
+    The AppImage carries its own libraries and Qt plugins. pacman, gpg or
+    plasmashell started with those would load the wrong ones and break, so
+    everything the bundle added is taken out again.
+    """
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        for k in [k for k in env if k.startswith("_PYI_")]:
+            del env[k]
+        for k in ("QT_PLUGIN_PATH", "QML2_IMPORT_PATH", "QML_IMPORT_PATH", "QT_QPA_PLATFORM"):
+            env.pop(k, None)
+        if env.get("HC_QT_QPA_PLATFORM"):              # what it was before AppRun
+            env["QT_QPA_PLATFORM"] = env["HC_QT_QPA_PLATFORM"]
+        env.pop("HC_QT_QPA_PLATFORM", None)
+        orig = env.pop("LD_LIBRARY_PATH_ORIG", "")
+        env.pop("LD_LIBRARY_PATH", None)
+        if orig:
+            env["LD_LIBRARY_PATH"] = orig
+    env.update(extra)
+    return env
+
 
 
 def run(cmd: list[str], timeout: int = 120) -> str:
@@ -17,7 +41,7 @@ def run(cmd: list[str], timeout: int = 120) -> str:
         return ""
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           env=ENV_C, errors="replace")
+                           env=system_env(LC_ALL="C"), errors="replace")
         return r.stdout
     except (subprocess.SubprocessError, OSError):
         return ""

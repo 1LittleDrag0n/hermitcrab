@@ -60,6 +60,7 @@ if [ -n "${SUDO_ASKPASS:-}" ]; then
 fi
 
 KP_EXCLUDES=()
+declare -A KP_COPIED=()     # excluded only because another section copied it
 if [ -n "${KP_EXCLUDE_FILE:-}" ] && [ -f "$KP_EXCLUDE_FILE" ]; then
     while IFS= read -r _kp_line || [ -n "$_kp_line" ]; do
         [ -n "$_kp_line" ] && KP_EXCLUDES+=("${_kp_line%/}")
@@ -95,7 +96,11 @@ kp_cp() {
     local src="${1%/}" dst="${2%/}" target
     [ -e "$src" ] || return 1
     # Returns 3 when excluded, so callers' "&& success ..." stays quiet
-    if is_excluded "$src"; then skipmsg "Excluded: $(_kp_short "$src")"; return 3; fi
+    if is_excluded "$src"; then
+        # already copied by another section → nothing worth mentioning
+        [ -n "${KP_COPIED[$src]:-}" ] || skipmsg "Excluded: $(_kp_short "$src")"
+        return 3
+    fi
     if [ -d "$dst" ]; then target="$dst/$(basename "$src")"; else target="$dst"; fi
     local -a rel=(); local r
     while IFS= read -r r; do [ -n "$r" ] && rel+=("$r"); done < <(_kp_excluded_children "$src")

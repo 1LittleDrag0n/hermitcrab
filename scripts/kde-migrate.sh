@@ -20,6 +20,8 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=kde-lib.sh
 source "$SCRIPT_DIR/kde-lib.sh" || { echo "kde-lib.sh not found next to this script"; exit 1; }
+# shellcheck source=hc-system.sh
+source "$SCRIPT_DIR/hc-system.sh" || { echo "hc-system.sh not found next to this script"; exit 1; }
 
 # ── Arguments ────────────────────────────────────────────────────────────────
 DEST_ARG=""
@@ -343,6 +345,11 @@ for f in .bashrc .bash_profile .bash_aliases .bash_logout \
     safe_copy "$HOME/$f" "$A/home/$f"
 done
 
+# AppImages first: they get their own folder (with menu entry and icon) and are
+# then left out of ~/.local/bin, where Shelly keeps them.
+info "Looking for AppImages (Shelly, CachyOS Package Installer)..."
+hc_backup_appimages "$A/appimages"
+
 safe_copy_dir "$HOME/.local/bin"                "$A/local/bin"
 # ~/.local/share/applications is skipped on purpose: launchers are
 # recreated by package installs, copying them leaves ghost menu entries.
@@ -465,6 +472,11 @@ is_excluded "@crontab" || crontab -l > "$M/crontab.txt" 2>/dev/null
 safe_copy_dir "$HOME/.config/systemd"       "$M/systemd-user"
 safe_copy     "$HOME/.config/environment.d" "$M/environment.d"
 safe_copy     "$HOME/.config/user-dirs.dirs" "$M/user-dirs.dirs"
+
+# =============================================================================
+header "15 · System tweaks (written down, never applied)"
+# =============================================================================
+hc_backup_tweaks "$OUT/system-tweaks"
 
 # =============================================================================
 header "Finalising"
